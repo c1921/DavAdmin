@@ -99,14 +99,17 @@ pub fn router(state: AppState) -> Router {
             post(reset_device),
         )
         .route("/api/v1/orphans", get(list_orphans))
-        .route("/api/v1/orphans/{username}", delete(delete_orphan))
-        .with_state(state.clone());
+        .route("/api/v1/orphans/{username}", delete(delete_orphan));
     let app = if state.config.base_path == "/" {
         inner
     } else {
-        Router::new().nest(&state.config.base_path, inner)
+        let index_with_trailing_slash = format!("{}/", state.config.base_path);
+        Router::new()
+            .route(&index_with_trailing_slash, get(index))
+            .nest(&state.config.base_path, inner)
     };
-    app.layer(middleware::from_fn(security_headers))
+    app.with_state(state)
+        .layer(middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -821,6 +824,20 @@ mod tests {
         assert!(valid_admin_username("admin@example.com"));
         assert!(!valid_admin_username("-v"));
         assert!(!valid_admin_username("管理员"));
+    }
+
+    #[tokio::test]
+    async fn index_accepts_base_path_with_or_without_trailing_slash() {
+        let (app, _directory, _users_file) = test_app(3600).await;
+
+        for uri in ["/dav-admin", "/dav-admin/"] {
+            let response = request(&app, "GET", uri, "", None, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "request to {uri}");
+
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(html.contains("WebDAV 凭据管理"), "request to {uri}");
+        }
     }
 
     #[tokio::test]
