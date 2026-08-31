@@ -13,7 +13,7 @@ use crate::model::{Metadata, SCHEMA_VERSION};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("凭据或元数据文件无法访问")]
+    #[error("文件或目录操作失败: {0}")]
     Io(#[from] std::io::Error),
     #[error("密码文件格式损坏")]
     CorruptCredentials,
@@ -282,20 +282,30 @@ fn ensure_child_directory(parent: &Path, name: &str) -> Result<PathBuf, StoreErr
     ensure_existing_directory(parent)?;
     let path = parent.join(name);
     match fs::create_dir(&path) {
-        Ok(()) => set_directory_permissions(&path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure_existing_directory(&path)?;
-        }
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(StoreError::Io(error)),
     }
+    ensure_existing_directory(&path)?;
+    set_directory_permissions(&path)?;
     Ok(path)
 }
 
 #[cfg(unix)]
 fn set_directory_permissions(path: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::metadata(path)?.permissions().mode();
+    if directory_mode_is_ready(mode) {
+        return Ok(());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o2770))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn directory_mode_is_ready(mode: u32) -> bool {
+    mode & 0o7777 == 0o2770
 }
 
 #[cfg(not(unix))]
@@ -470,11 +480,44 @@ mod tests {
 
     #[test]
     fn application_directories_are_created_and_never_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let directories = ApplicationDirectories::new(dir.path().to_owned());
+        let external_root = std::env::var_os("DAVADMIN_TEST_DATA_ROOT").map(PathBuf::from);
+        let temporary = if external_root.is_none() {
+            Some(tempfile::tempdir().unwrap())
+        } else {
+            None
+        };
+        let root = external_root
+            .as_deref()
+            .unwrap_or_else(|| temporary.as_ref().unwrap().path());
+        #[cfg(unix)]
+        if external_root.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o2770)).unwrap();
+        }
+        let directories = ApplicationDirectories::new(root.to_owned());
         let path = directories.ensure("alice", "joplin").unwrap();
         assert!(path.is_dir());
         assert_eq!(directories.ensure("alice", "joplin").unwrap(), path);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(directory_mode_is_ready(
+                fs::metadata(path).unwrap().permissions().mode()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_setgid_mode_skips_redundant_permission_change() {
+        assert!(directory_mode_is_ready(0o2770));
+        assert!(!directory_mode_is_ready(0o0770));
+        assert!(!directory_mode_is_ready(0o2750));
+    }
+
+    #[test]
+    fn io_errors_include_the_operating_system_cause() {
+        let error = StoreError::Io(std::io::Error::from_raw_os_error(1)).to_string();
+        assert!(error.contains("os error 1"));
     }
 
     #[test]

@@ -73,7 +73,9 @@ sudo chown davadmin:davadmin /etc/webdav/session.key
 sudo chmod 0600 /etc/webdav/session.key
 ```
 
-`/srv/webdav` 的 setgid 位让 DavAdmin 创建的用户和应用目录继承 `www-data` 组；systemd 服务同时使用 `UMask=0007`。不要让非服务用户写入该目录，否则可能制造符号链接或替换受保护路径。
+`/srv/webdav` 的 setgid 位让 DavAdmin 创建的用户和应用目录继承 `www-data` 组；systemd 服务同时使用 `UMask=0007`，因此新目录在 `mkdir` 完成时就应是 `02770`。DavAdmin 检测到正确模式后不会再执行冗余的 `chmod`，从而保持 `RestrictSUIDSGID=true` 的 systemd 加固。
+
+如果数据根目录或已有子目录不是 `02770`，程序会尝试修正权限；在加固服务中该操作可能被拒绝，并在日志中记录底层 errno。此时应由管理员在服务外修正目录权限，而不是关闭 `RestrictSUIDSGID`。不要让非服务用户写入数据根目录，否则可能制造符号链接或替换受保护路径。
 
 创建管理员：
 
