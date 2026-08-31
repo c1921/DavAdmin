@@ -20,18 +20,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-touch "$workdir/users.htpasswd" "$workdir/metadata.json"
-printf '{"schemaVersion":1,"users":[]}\n' >"$workdir/metadata.json"
+touch "$workdir/users.htpasswd" "$workdir/apps.groups" "$workdir/metadata.json"
+mkdir "$workdir/data"
+printf '{"schemaVersion":2,"users":[]}\n' >"$workdir/metadata.json"
 printf 'smoke-password\n' | htpasswd -c -i -B -C 12 "$workdir/admin.htpasswd" smoke >/dev/null
 head -c 48 /dev/urandom >"$workdir/session.key"
-chmod 600 "$workdir/session.key" "$workdir/admin.htpasswd" "$workdir/metadata.json"
+chmod 600 "$workdir/session.key" "$workdir/admin.htpasswd" "$workdir/metadata.json" "$workdir/apps.groups"
 chmod 640 "$workdir/users.htpasswd"
 
 DAVADMIN_LISTEN=127.0.0.1:18765 \
 DAVADMIN_BASE_PATH=/dav-admin \
+DAVADMIN_DAV_BASE_URL=/dav \
 DAVADMIN_USERS_FILE="$workdir/users.htpasswd" \
+DAVADMIN_GROUPS_FILE="$workdir/apps.groups" \
 DAVADMIN_ADMIN_FILE="$workdir/admin.htpasswd" \
 DAVADMIN_METADATA_FILE="$workdir/metadata.json" \
+DAVADMIN_DATA_ROOT="$workdir/data" \
 DAVADMIN_HTPASSWD="$(command -v htpasswd)" \
 DAVADMIN_SESSION_KEY_FILE="$workdir/session.key" \
 DAVADMIN_PRODUCTION=false \

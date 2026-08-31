@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -15,10 +15,7 @@ pub struct Metadata {
 
 impl Default for Metadata {
     fn default() -> Self {
-        Self {
-            schema_version: SCHEMA_VERSION,
-            users: Vec::new(),
-        }
+        Self { schema_version: SCHEMA_VERSION, users: Vec::new() }
     }
 }
 
@@ -30,14 +27,35 @@ pub struct PrimaryUser {
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
-    pub devices: Vec<DeviceCredential>,
+    pub devices: Vec<UserDevice>,
+    #[serde(default)]
+    pub applications: Vec<Application>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UserDevice {
+    pub id: String,
+    pub display_name: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Application {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub credentials: Vec<DeviceCredential>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCredential {
-    pub id: String,
-    pub display_name: String,
+    pub device_id: String,
     pub username: String,
     pub created_at: String,
     pub updated_at: String,
@@ -45,16 +63,28 @@ pub struct DeviceCredential {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UserInput {
+pub struct EntityInput {
     pub id: String,
     pub display_name: String,
 }
 
+pub type UserInput = EntityInput;
+pub type DeviceInput = EntityInput;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeviceInput {
+pub struct ApplicationInput {
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceIdsInput {
+    #[serde(default)]
+    pub device_ids: Vec<String>,
 }
 
 pub fn normalize_identifier(value: &str) -> Result<String, &'static str> {
@@ -73,12 +103,23 @@ pub fn normalize_identifier(value: &str) -> Result<String, &'static str> {
             return Err("标识只能包含 ASCII 字母、数字和连字符");
         }
     }
-    while result.ends_with('-') {
-        result.pop();
-    }
+    while result.ends_with('-') { result.pop(); }
     if result.is_empty() || result.len() > 32 {
         return Err("标识长度必须为 1 到 32 个字符");
     }
+    Ok(result)
+}
+
+pub fn normalize_device_ids(values: Vec<String>) -> Result<Vec<String>, &'static str> {
+    if values.is_empty() { return Err("请至少选择一个设备"); }
+    let mut result = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for value in values {
+        let id = normalize_identifier(&value)?;
+        if !seen.insert(id.clone()) { return Err("设备列表中存在重复项"); }
+        result.push(id);
+    }
+    result.sort();
     Ok(result)
 }
 
@@ -91,27 +132,62 @@ pub fn validate_display_name(value: &str) -> Result<String, &'static str> {
     }
 }
 
+pub fn credential_username(user_id: &str, application_id: &str, device_id: &str) -> String {
+    format!("{user_id}.{application_id}.{device_id}")
+}
+
+pub fn authorization_group(user_id: &str, application_id: &str) -> String {
+    format!("davadmin.{user_id}.{application_id}")
+}
+
 pub fn now() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .expect("RFC3339 formatting")
+    OffsetDateTime::now_utc().format(&Rfc3339).expect("RFC3339 formatting")
 }
 
 impl Metadata {
     pub fn known_usernames(&self) -> HashSet<&str> {
-        self.users
-            .iter()
-            .flat_map(|user| user.devices.iter().map(|device| device.username.as_str()))
-            .collect()
+        self.users.iter().flat_map(|user| user.applications.iter())
+            .flat_map(|application| application.credentials.iter())
+            .map(|credential| credential.username.as_str()).collect()
     }
 
-    pub fn reconcile(&mut self, credential_usernames: &HashSet<String>) -> usize {
+    pub fn authorization_groups(&self) -> BTreeMap<String, Vec<String>> {
+        let mut groups = BTreeMap::new();
+        for user in &self.users {
+            for application in &user.applications {
+                if application.credentials.is_empty() { continue; }
+                let mut members: Vec<_> = application.credentials.iter()
+                    .map(|credential| credential.username.clone()).collect();
+                members.sort();
+                groups.insert(authorization_group(&user.id, &application.id), members);
+            }
+        }
+        groups
+    }
+
+    pub fn reconcile(
+        &mut self,
+        credential_usernames: &HashSet<String>,
+        authorization_groups: &BTreeMap<String, Vec<String>>,
+    ) -> usize {
         let mut removed = 0;
         for user in &mut self.users {
-            let before = user.devices.len();
-            user.devices
-                .retain(|device| credential_usernames.contains(&device.username));
-            removed += before - user.devices.len();
+            for application in &mut user.applications {
+                let user_id = user.id.clone();
+                let application_id = application.id.clone();
+                let group = authorization_group(&user.id, &application.id);
+                let members: HashSet<&str> = authorization_groups.get(&group).into_iter()
+                    .flatten().map(String::as_str).collect();
+                let before = application.credentials.len();
+                application.credentials.retain(|credential| {
+                    credential.username
+                        == credential_username(&user_id, &application_id, &credential.device_id)
+                        && credential_usernames.contains(&credential.username)
+                        && members.contains(credential.username.as_str())
+                        && user.devices.iter().any(|device| device.id == credential.device_id)
+                });
+                removed += before - application.credentials.len();
+            }
         }
         removed
     }
@@ -122,10 +198,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identifiers_are_normalized_and_validated() {
+    fn identifiers_are_normalized_and_delimiters_are_rejected() {
         assert_eq!(normalize_identifier(" My_Phone 2 ").unwrap(), "my-phone-2");
+        assert!(normalize_identifier("phone.work").is_err());
         assert!(normalize_identifier("手机").is_err());
         assert!(normalize_identifier("---").is_err());
+    }
+
+    #[test]
+    fn duplicate_device_selections_are_rejected() {
+        assert!(normalize_device_ids(vec!["phone".into(), "Phone".into()]).is_err());
+    }
+
+    #[test]
+    fn usernames_and_groups_are_unambiguous() {
+        assert_eq!(credential_username("alice", "joplin", "phone"), "alice.joplin.phone");
+        assert_eq!(authorization_group("alice", "joplin"), "davadmin.alice.joplin");
     }
 
     #[test]

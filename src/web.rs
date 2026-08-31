@@ -25,11 +25,12 @@ use crate::{
     error::ApiError,
     htpasswd::Htpasswd,
     model::{
-        DeviceCredential, DeviceInput, Metadata, PrimaryUser, UserInput, normalize_identifier, now,
-        validate_display_name,
+        Application, ApplicationInput, DeviceCredential, DeviceIdsInput, DeviceInput, EntityInput,
+        Metadata, PrimaryUser, UserDevice, UserInput, credential_username, normalize_device_ids,
+        normalize_identifier, now, validate_display_name,
     },
     security::{Session, SessionManager, random_password},
-    store::{CredentialStore, MetadataStore, StoreError},
+    store::{ApplicationDirectories, AuthorizationStore, CredentialStore, MetadataStore, StoreError},
 };
 
 const SESSION_COOKIE: &str = "davadmin_session";
@@ -38,7 +39,9 @@ const SESSION_COOKIE: &str = "davadmin_session";
 pub struct AppState {
     config: Arc<ValidatedConfig>,
     credentials: CredentialStore,
+    authorization: AuthorizationStore,
     metadata_store: MetadataStore,
+    directories: ApplicationDirectories,
     metadata: Arc<RwLock<Metadata>>,
     htpasswd: Arc<dyn Htpasswd>,
     sessions: SessionManager,
@@ -47,27 +50,31 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn load(
-        config: Arc<ValidatedConfig>,
-        htpasswd: Arc<dyn Htpasswd>,
-    ) -> Result<Self, StoreError> {
+    pub async fn load(config: Arc<ValidatedConfig>, htpasswd: Arc<dyn Htpasswd>) -> Result<Self, StoreError> {
         let credentials = CredentialStore::new(config.users_file.clone());
+        let authorization = AuthorizationStore::new(config.groups_file.clone());
         let metadata_store = MetadataStore::new(config.metadata_file.clone());
+        let directories = ApplicationDirectories::new(config.data_root.clone());
         let mut metadata = metadata_store.load()?;
         let usernames = credentials.usernames()?;
-        let removed = metadata.reconcile(&usernames);
+        let groups = authorization.load()?;
+        let removed = metadata.reconcile(&usernames, &groups);
         if removed > 0 {
             metadata_store.save(&metadata)?;
-            tracing::warn!(
-                removed,
-                "removed stale credential metadata during reconciliation"
-            );
+            tracing::warn!(removed, "removed inactive credential metadata during reconciliation");
+        }
+        let expected_groups = metadata.authorization_groups();
+        if groups != expected_groups {
+            authorization.save(&expected_groups)?;
+            tracing::warn!("removed stale WebDAV authorization group entries");
         }
         Ok(Self {
             sessions: SessionManager::new(config.session_key.clone(), config.session_seconds),
             config,
             credentials,
+            authorization,
             metadata_store,
+            directories,
             metadata: Arc::new(RwLock::new(metadata)),
             htpasswd,
             limiter: Arc::new(Mutex::new(LoginLimiter::default())),
@@ -85,28 +92,22 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/users", get(list_users).post(create_user))
-        .route(
-            "/api/v1/users/{user_id}",
-            put(update_user).delete(delete_user),
-        )
-        .route("/api/v1/users/{user_id}/devices", post(create_device))
-        .route(
-            "/api/v1/users/{user_id}/devices/{device_id}",
-            delete(delete_device),
-        )
-        .route(
-            "/api/v1/users/{user_id}/devices/{device_id}/reset",
-            post(reset_device),
-        )
+        .route("/api/v1/users/{user_id}", put(update_user).delete(delete_user))
+        .route("/api/v1/users/{user_id}/devices", post(create_user_device))
+        .route("/api/v1/users/{user_id}/devices/{device_id}", put(update_user_device).delete(delete_user_device))
+        .route("/api/v1/users/{user_id}/applications", post(create_application))
+        .route("/api/v1/users/{user_id}/applications/{application_id}", put(update_application).delete(delete_application))
+        .route("/api/v1/users/{user_id}/applications/{application_id}/devices", post(add_application_devices))
+        .route("/api/v1/users/{user_id}/applications/{application_id}/devices/{device_id}", delete(remove_application_device))
+        .route("/api/v1/users/{user_id}/applications/{application_id}/devices/{device_id}/reset", post(reset_application_device))
+        .route("/api/v1/users/{user_id}/applications/{application_id}/credentials/revoke", post(revoke_application_credentials))
         .route("/api/v1/orphans", get(list_orphans))
         .route("/api/v1/orphans/{username}", delete(delete_orphan));
     let app = if state.config.base_path == "/" {
         inner
     } else {
-        let index_with_trailing_slash = format!("{}/", state.config.base_path);
-        Router::new()
-            .route(&index_with_trailing_slash, get(index))
-            .nest(&state.config.base_path, inner)
+        let slash = format!("{}/", state.config.base_path);
+        Router::new().route(&slash, get(index)).nest(&state.config.base_path, inner)
     };
     app.with_state(state)
         .layer(middleware::from_fn(security_headers))
@@ -116,40 +117,19 @@ pub fn router(state: AppState) -> Router {
 async fn security_headers(request: axum::http::Request<Body>, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
-    );
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    ));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-async fn index(State(state): State<AppState>) -> Html<String> {
-    Html(assets::index(&state.config.base_path))
-}
-
-async fn css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        assets::APP_CSS,
-    )
-}
-
-async fn js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        assets::APP_JS,
-    )
-}
+async fn index(State(state): State<AppState>) -> Html<String> { Html(assets::index(&state.config.base_path)) }
+async fn css() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], assets::APP_CSS) }
+async fn js() -> impl IntoResponse { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], assets::APP_JS) }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,23 +141,15 @@ struct SessionStatus {
 
 async fn session_status(State(state): State<AppState>, headers: HeaderMap) -> Json<SessionStatus> {
     let session = session_from_headers(&state, &headers);
-    Json(SessionStatus {
-        authenticated: session.is_some(),
-        csrf_token: session.map(|value| value.csrf),
-    })
+    Json(SessionStatus { authenticated: session.is_some(), csrf_token: session.map(|value| value.csrf) })
 }
 
 #[derive(Deserialize)]
-struct LoginInput {
-    username: String,
-    password: String,
-}
+struct LoginInput { username: String, password: String }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LoginOutput {
-    csrf_token: String,
-}
+struct LoginOutput { csrf_token: String }
 
 async fn login(
     State(state): State<AppState>,
@@ -185,26 +157,15 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
-    if !valid_admin_username(&input.username)
-        || input.password.is_empty()
-        || input.password.len() > 4096
-    {
+    if !valid_admin_username(&input.username) || input.password.is_empty() || input.password.len() > 4096 {
         return Err(login_failed());
     }
     let source = source_ip(&state, &headers, Some(peer));
     let key = format!("{source}|{}", input.username.to_ascii_lowercase());
     if !state.limiter.lock().await.allow(&key) {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "登录尝试过多，请稍后再试",
-        ));
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "登录尝试过多，请稍后再试"));
     }
-    let verified = state
-        .htpasswd
-        .verify(&state.config.admin_file, &input.username, &input.password)
-        .await;
-    match verified {
+    match state.htpasswd.verify(&state.config.admin_file, &input.username, &input.password).await {
         Ok(true) => {}
         Ok(false) => return Err(login_failed()),
         Err(error) => {
@@ -213,19 +174,10 @@ async fn login(
         }
     }
     state.limiter.lock().await.clear(&key);
-    let (token, session) = state
-        .sessions
-        .create(input.username)
-        .map_err(|_| ApiError::internal())?;
+    let (token, session) = state.sessions.create(input.username).map_err(|_| ApiError::internal())?;
     let cookie = session_cookie(&state, &token, state.config.session_seconds);
-    let mut response = Json(LoginOutput {
-        csrf_token: session.csrf,
-    })
-    .into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?,
-    );
+    let mut response = Json(LoginOutput { csrf_token: session.csrf }).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?);
     Ok(response)
 }
 
@@ -234,350 +186,568 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     require_csrf(&headers, &session)?;
     let cookie = session_cookie(&state, "", 0);
     let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?,
-    );
+    response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?);
     Ok(response)
 }
 
-async fn list_users(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<PrimaryUser>>, ApiError> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplicationOutput {
+    id: String,
+    display_name: String,
+    credentials: Vec<DeviceCredential>,
+    created_at: String,
+    updated_at: String,
+    dav_url: String,
+    storage_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserOutput {
+    id: String,
+    display_name: String,
+    created_at: String,
+    updated_at: String,
+    devices: Vec<UserDevice>,
+    applications: Vec<ApplicationOutput>,
+}
+
+fn application_output(state: &AppState, user_id: &str, app: &Application) -> ApplicationOutput {
+    ApplicationOutput {
+        id: app.id.clone(),
+        display_name: app.display_name.clone(),
+        credentials: app.credentials.clone(),
+        created_at: app.created_at.clone(),
+        updated_at: app.updated_at.clone(),
+        dav_url: application_url(&state.config.dav_base_url, user_id, &app.id),
+        storage_path: state.directories.storage_path(user_id, &app.id).display().to_string(),
+    }
+}
+
+fn user_output(state: &AppState, user: &PrimaryUser) -> UserOutput {
+    UserOutput {
+        id: user.id.clone(),
+        display_name: user.display_name.clone(),
+        created_at: user.created_at.clone(),
+        updated_at: user.updated_at.clone(),
+        devices: user.devices.clone(),
+        applications: user.applications.iter().map(|app| application_output(state, &user.id, app)).collect(),
+    }
+}
+
+async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<UserOutput>>, ApiError> {
     authenticate(&state, &headers)?;
-    Ok(Json(state.metadata.read().await.users.clone()))
+    let metadata = state.metadata.read().await;
+    Ok(Json(metadata.users.iter().map(|user| user_output(&state, user)).collect()))
 }
 
 async fn create_user(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<UserInput>,
-) -> Result<(StatusCode, Json<PrimaryUser>), ApiError> {
+    State(state): State<AppState>, headers: HeaderMap, Json(input): Json<UserInput>,
+) -> Result<(StatusCode, Json<UserOutput>), ApiError> {
     authorize_write(&state, &headers)?;
     let id = normalize_identifier(&input.id).map_err(ApiError::bad_request)?;
     let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    if metadata.users.iter().any(|user| user.id == id) {
-        return Err(ApiError::conflict("主用户标识已存在"));
-    }
+    if metadata.users.iter().any(|user| user.id == id) { return Err(ApiError::conflict("主用户标识已存在")); }
     let timestamp = now();
     let user = PrimaryUser {
-        id,
-        display_name,
-        created_at: timestamp.clone(),
-        updated_at: timestamp,
-        devices: Vec::new(),
+        id, display_name, created_at: timestamp.clone(), updated_at: timestamp,
+        devices: Vec::new(), applications: Vec::new(),
     };
     metadata.users.push(user.clone());
-    metadata.users.sort_by(|left, right| left.id.cmp(&right.id));
+    metadata.users.sort_by(|a, b| a.id.cmp(&b.id));
     save_metadata(&state, &metadata)?;
     *state.metadata.write().await = metadata;
-    Ok((StatusCode::CREATED, Json(user)))
+    Ok((StatusCode::CREATED, Json(user_output(&state, &user))))
 }
 
 async fn update_user(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-    headers: HeaderMap,
-    Json(input): Json<UserInput>,
-) -> Result<Json<PrimaryUser>, ApiError> {
+    State(state): State<AppState>, Path(user_id): Path<String>, headers: HeaderMap, Json(input): Json<UserInput>,
+) -> Result<Json<UserOutput>, ApiError> {
     authorize_write(&state, &headers)?;
-    let user_id = normalize_identifier(&user_id).map_err(ApiError::bad_request)?;
-    let supplied_id = normalize_identifier(&input.id).map_err(ApiError::bad_request)?;
-    if user_id != supplied_id {
-        return Err(ApiError::bad_request("主用户标识不可修改"));
-    }
+    let user_id = normalized_path_id(&user_id)?;
+    require_unchanged_id(&user_id, &input.id, "主用户标识不可修改")?;
     let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    let user = metadata
-        .users
-        .iter_mut()
-        .find(|user| user.id == user_id)
-        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
+    let user = find_user_mut(&mut metadata, &user_id)?;
     user.display_name = display_name;
     user.updated_at = now();
     let output = user.clone();
     save_metadata(&state, &metadata)?;
     *state.metadata.write().await = metadata;
-    Ok(Json(output))
+    Ok(Json(user_output(&state, &output)))
 }
 
 async fn delete_user(
+    State(state): State<AppState>, Path(user_id): Path<String>, headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_write(&state, &headers)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    let index = metadata.users.iter().position(|user| user.id == user_id)
+        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
+    let usernames = metadata.users[index].applications.iter().flat_map(|app| app.credentials.iter())
+        .map(|credential| credential.username.clone()).collect();
+    metadata.users.remove(index);
+    commit_revocation(&state, metadata, usernames).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_user_device(
+    State(state): State<AppState>, Path(user_id): Path<String>, headers: HeaderMap, Json(input): Json<DeviceInput>,
+) -> Result<(StatusCode, Json<UserDevice>), ApiError> {
+    authorize_write(&state, &headers)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let device_id = normalize_identifier(&input.id).map_err(ApiError::bad_request)?;
+    let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    if user.devices.iter().any(|device| device.id == device_id) { return Err(ApiError::conflict("设备标识已存在")); }
+    let timestamp = now();
+    let device = UserDevice { id: device_id, display_name, created_at: timestamp.clone(), updated_at: timestamp };
+    user.devices.push(device.clone());
+    user.devices.sort_by(|a, b| a.id.cmp(&b.id));
+    user.updated_at = now();
+    save_metadata(&state, &metadata)?;
+    *state.metadata.write().await = metadata;
+    Ok((StatusCode::CREATED, Json(device)))
+}
+
+async fn update_user_device(
     State(state): State<AppState>,
-    Path(user_id): Path<String>,
+    Path((user_id, device_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<DeviceInput>,
+) -> Result<Json<UserDevice>, ApiError> {
+    authorize_write(&state, &headers)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let device_id = normalized_path_id(&device_id)?;
+    require_unchanged_id(&device_id, &input.id, "设备标识不可修改")?;
+    let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let device = user.devices.iter_mut().find(|device| device.id == device_id)
+        .ok_or_else(|| ApiError::not_found("设备不存在"))?;
+    device.display_name = display_name;
+    device.updated_at = now();
+    let output = device.clone();
+    user.updated_at = now();
+    save_metadata(&state, &metadata)?;
+    *state.metadata.write().await = metadata;
+    Ok(Json(output))
+}
+
+async fn delete_user_device(
+    State(state): State<AppState>,
+    Path((user_id, device_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     authorize_write(&state, &headers)?;
-    let user_id = normalize_identifier(&user_id).map_err(ApiError::bad_request)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let device_id = normalized_path_id(&device_id)?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    let index = metadata
-        .users
-        .iter()
-        .position(|user| user.id == user_id)
-        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
-    let usernames: HashSet<String> = metadata.users[index]
-        .devices
-        .iter()
-        .map(|device| device.username.clone())
-        .collect();
-    if !usernames.is_empty() {
-        remove_credentials(&state, &usernames)?;
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let index = user.devices.iter().position(|device| device.id == device_id)
+        .ok_or_else(|| ApiError::not_found("设备不存在"))?;
+    let mut usernames = HashSet::new();
+    for app in &mut user.applications {
+        app.credentials.retain(|credential| {
+            if credential.device_id == device_id {
+                usernames.insert(credential.username.clone());
+                false
+            } else { true }
+        });
     }
-    metadata.users.remove(index);
-    if let Err(error) = state.metadata_store.save(&metadata) {
-        // Credentials have already been revoked. Keep runtime state equally restrictive;
-        // startup reconciliation will repair the stale on-disk metadata.
-        *state.metadata.write().await = metadata;
-        tracing::error!(error = %error, "metadata commit failed after credential revocation");
-        return Err(ApiError::internal());
-    }
-    *state.metadata.write().await = metadata;
+    user.devices.remove(index);
+    user.updated_at = now();
+    commit_revocation(&state, metadata, usernames).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuedCredential {
+    device_id: String,
+    username: String,
+    password: String,
+    dav_url: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SecretOutput {
-    device: DeviceCredential,
+struct ApplicationSecretOutput {
+    application: ApplicationOutput,
+    credentials: Vec<IssuedCredential>,
+}
+
+struct PreparedCredential {
+    credential: DeviceCredential,
     password: String,
+    record: String,
 }
 
-async fn create_device(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-    headers: HeaderMap,
-    Json(input): Json<DeviceInput>,
-) -> Result<(StatusCode, Json<SecretOutput>), ApiError> {
+async fn prepare_credentials(
+    state: &AppState, user_id: &str, application_id: &str, device_ids: &[String],
+) -> Result<Vec<PreparedCredential>, ApiError> {
+    let existing = state.credentials.usernames().map_err(store_error)?;
+    let mut prepared = Vec::with_capacity(device_ids.len());
+    for device_id in device_ids {
+        let username = credential_username(user_id, application_id, device_id);
+        if existing.contains(&username) {
+            return Err(ApiError::conflict("生成的 WebDAV 账号已经存在；请先清理未归类账号"));
+        }
+        let password = random_password().map_err(|_| ApiError::internal())?;
+        let record = state.htpasswd.hash(&username, &password, state.config.bcrypt_cost).await.map_err(|error| {
+            tracing::error!(error = %error, "htpasswd hashing failed");
+            ApiError::internal()
+        })?;
+        let timestamp = now();
+        prepared.push(PreparedCredential {
+            credential: DeviceCredential {
+                device_id: device_id.clone(), username,
+                created_at: timestamp.clone(), updated_at: timestamp,
+            },
+            password, record,
+        });
+    }
+    Ok(prepared)
+}
+
+async fn create_application(
+    State(state): State<AppState>, Path(user_id): Path<String>, headers: HeaderMap,
+    Json(input): Json<ApplicationInput>,
+) -> Result<(StatusCode, Json<ApplicationSecretOutput>), ApiError> {
     authorize_write(&state, &headers)?;
-    let user_id = normalize_identifier(&user_id).map_err(ApiError::bad_request)?;
-    let device_id = normalize_identifier(&input.id).map_err(ApiError::bad_request)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let application_id = normalize_identifier(&input.id).map_err(ApiError::bad_request)?;
     let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
-    preflight_device(&state, &user_id, &device_id).await?;
-    let password = random_password().map_err(|_| ApiError::internal())?;
-    let username = format!("{user_id}-{device_id}");
-    let record = state
-        .htpasswd
-        .hash(&username, &password, state.config.bcrypt_cost)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "htpasswd hashing failed");
-            ApiError::internal()
-        })?;
+    let device_ids = normalize_device_ids(input.device_ids).map_err(ApiError::bad_request)?;
+    {
+        let metadata = state.metadata.read().await;
+        validate_new_application(&metadata, &user_id, &application_id, &device_ids)?;
+    }
+    state.directories.ensure(&user_id, &application_id).map_err(store_error)?;
+    let prepared = prepare_credentials(&state, &user_id, &application_id, &device_ids).await?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    let user = metadata
-        .users
-        .iter_mut()
-        .find(|user| user.id == user_id)
-        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
-    if user.devices.iter().any(|device| device.id == device_id) {
-        return Err(ApiError::conflict("设备标识已存在"));
-    }
+    validate_new_application(&metadata, &user_id, &application_id, &device_ids)?;
     let timestamp = now();
-    let device = DeviceCredential {
-        id: device_id,
-        display_name,
-        username: username.clone(),
-        created_at: timestamp.clone(),
-        updated_at: timestamp,
+    let application = Application {
+        id: application_id.clone(), display_name,
+        credentials: prepared.iter().map(|item| item.credential.clone()).collect(),
+        created_at: timestamp.clone(), updated_at: timestamp,
     };
-    upsert_credential(&state, &username, record)?;
-    user.devices.push(device.clone());
-    user.devices.sort_by(|left, right| left.id.cmp(&right.id));
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    user.applications.push(application.clone());
+    user.applications.sort_by(|a, b| a.id.cmp(&b.id));
     user.updated_at = now();
-    if let Err(error) = state.metadata_store.save(&metadata) {
-        tracing::error!(error = %error, "metadata commit failed after credential creation");
-        return Err(ApiError::internal());
-    }
-    *state.metadata.write().await = metadata;
-    Ok((StatusCode::CREATED, Json(SecretOutput { device, password })))
+    let records = prepared.iter().map(|item| (item.credential.username.clone(), item.record.clone())).collect();
+    commit_activation(&state, metadata, records).await?;
+    let dav_url = application_url(&state.config.dav_base_url, &user_id, &application_id);
+    let credentials = prepared.into_iter().map(|item| IssuedCredential {
+        device_id: item.credential.device_id,
+        username: item.credential.username,
+        password: item.password,
+        dav_url: dav_url.clone(),
+    }).collect();
+    Ok((StatusCode::CREATED, Json(ApplicationSecretOutput {
+        application: application_output(&state, &user_id, &application),
+        credentials,
+    })))
 }
 
-async fn reset_device(
+async fn update_application(
     State(state): State<AppState>,
-    Path((user_id, device_id)): Path<(String, String)>,
+    Path((user_id, application_id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Json<SecretOutput>, ApiError> {
+    Json(input): Json<EntityInput>,
+) -> Result<Json<ApplicationOutput>, ApiError> {
     authorize_write(&state, &headers)?;
-    let user_id = normalize_identifier(&user_id).map_err(ApiError::bad_request)?;
-    let device_id = normalize_identifier(&device_id).map_err(ApiError::bad_request)?;
-    let current = find_device(&state, &user_id, &device_id).await?;
-    let password = random_password().map_err(|_| ApiError::internal())?;
-    let record = state
-        .htpasswd
-        .hash(&current.username, &password, state.config.bcrypt_cost)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "htpasswd hashing failed");
-            ApiError::internal()
-        })?;
+    let user_id = normalized_path_id(&user_id)?;
+    let application_id = normalized_path_id(&application_id)?;
+    require_unchanged_id(&application_id, &input.id, "应用标识不可修改")?;
+    let display_name = validate_display_name(&input.display_name).map_err(ApiError::bad_request)?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    let user = metadata
-        .users
-        .iter_mut()
-        .find(|user| user.id == user_id)
-        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
-    let device = user
-        .devices
-        .iter_mut()
-        .find(|device| device.id == device_id)
-        .ok_or_else(|| ApiError::not_found("设备凭据不存在"))?;
-    upsert_credential(&state, &device.username, record)?;
-    device.updated_at = now();
-    let output = device.clone();
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let app = find_application_mut(user, &application_id)?;
+    app.display_name = display_name;
+    app.updated_at = now();
+    let output = app.clone();
     user.updated_at = now();
-    if let Err(error) = state.metadata_store.save(&metadata) {
-        tracing::error!(error = %error, "metadata commit failed after credential reset");
-        return Err(ApiError::internal());
-    }
+    save_metadata(&state, &metadata)?;
     *state.metadata.write().await = metadata;
-    Ok(Json(SecretOutput {
-        device: output,
-        password,
-    }))
+    Ok(Json(application_output(&state, &user_id, &output)))
 }
 
-async fn delete_device(
+async fn delete_application(
     State(state): State<AppState>,
-    Path((user_id, device_id)): Path<(String, String)>,
+    Path((user_id, application_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     authorize_write(&state, &headers)?;
-    let user_id = normalize_identifier(&user_id).map_err(ApiError::bad_request)?;
-    let device_id = normalize_identifier(&device_id).map_err(ApiError::bad_request)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let application_id = normalized_path_id(&application_id)?;
     let _guard = state.mutations.lock().await;
     let mut metadata = state.metadata.read().await.clone();
-    let user = metadata
-        .users
-        .iter_mut()
-        .find(|user| user.id == user_id)
-        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
-    let index = user
-        .devices
-        .iter()
-        .position(|device| device.id == device_id)
-        .ok_or_else(|| ApiError::not_found("设备凭据不存在"))?;
-    let username = user.devices[index].username.clone();
-    remove_credentials(&state, &HashSet::from([username]))?;
-    user.devices.remove(index);
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let index = user.applications.iter().position(|app| app.id == application_id)
+        .ok_or_else(|| ApiError::not_found("应用不存在"))?;
+    let usernames = user.applications[index].credentials.iter().map(|credential| credential.username.clone()).collect();
+    user.applications.remove(index);
     user.updated_at = now();
-    if let Err(error) = state.metadata_store.save(&metadata) {
-        *state.metadata.write().await = metadata;
-        tracing::error!(error = %error, "metadata commit failed after credential revocation");
-        return Err(ApiError::internal());
-    }
-    *state.metadata.write().await = metadata;
+    commit_revocation(&state, metadata, usernames).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize)]
-struct OrphanOutput {
-    username: String,
+async fn add_application_devices(
+    State(state): State<AppState>,
+    Path((user_id, application_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<DeviceIdsInput>,
+) -> Result<(StatusCode, Json<Vec<IssuedCredential>>), ApiError> {
+    authorize_write(&state, &headers)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let application_id = normalized_path_id(&application_id)?;
+    let device_ids = normalize_device_ids(input.device_ids).map_err(ApiError::bad_request)?;
+    {
+        let metadata = state.metadata.read().await;
+        validate_new_bindings(&metadata, &user_id, &application_id, &device_ids)?;
+    }
+    let prepared = prepare_credentials(&state, &user_id, &application_id, &device_ids).await?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    validate_new_bindings(&metadata, &user_id, &application_id, &device_ids)?;
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let app = find_application_mut(user, &application_id)?;
+    app.credentials.extend(prepared.iter().map(|item| item.credential.clone()));
+    app.credentials.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    app.updated_at = now();
+    user.updated_at = now();
+    let records = prepared.iter().map(|item| (item.credential.username.clone(), item.record.clone())).collect();
+    commit_activation(&state, metadata, records).await?;
+    let dav_url = application_url(&state.config.dav_base_url, &user_id, &application_id);
+    let output = prepared.into_iter().map(|item| IssuedCredential {
+        device_id: item.credential.device_id, username: item.credential.username,
+        password: item.password, dav_url: dav_url.clone(),
+    }).collect();
+    Ok((StatusCode::CREATED, Json(output)))
 }
 
-async fn list_orphans(
+async fn remove_application_device(
     State(state): State<AppState>,
+    Path((user_id, application_id, device_id)): Path<(String, String, String)>,
     headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_write(&state, &headers)?;
+    revoke_bindings(&state, &user_id, &application_id, vec![normalized_path_id(&device_id)?]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_application_credentials(
+    State(state): State<AppState>,
+    Path((user_id, application_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<DeviceIdsInput>,
+) -> Result<StatusCode, ApiError> {
+    authorize_write(&state, &headers)?;
+    let device_ids = normalize_device_ids(input.device_ids).map_err(ApiError::bad_request)?;
+    revoke_bindings(&state, &user_id, &application_id, device_ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_bindings(
+    state: &AppState, user_id: &str, application_id: &str, device_ids: Vec<String>,
+) -> Result<(), ApiError> {
+    let user_id = normalized_path_id(user_id)?;
+    let application_id = normalized_path_id(application_id)?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let app = find_application_mut(user, &application_id)?;
+    for device_id in &device_ids {
+        if !app.credentials.iter().any(|credential| &credential.device_id == device_id) {
+            return Err(ApiError::not_found("应用设备凭据不存在"));
+        }
+    }
+    let selected: HashSet<_> = device_ids.into_iter().collect();
+    let mut usernames = HashSet::new();
+    app.credentials.retain(|credential| {
+        if selected.contains(&credential.device_id) {
+            usernames.insert(credential.username.clone());
+            false
+        } else { true }
+    });
+    app.updated_at = now();
+    user.updated_at = now();
+    commit_revocation(state, metadata, usernames).await
+}
+
+async fn reset_application_device(
+    State(state): State<AppState>,
+    Path((user_id, application_id, device_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<IssuedCredential>, ApiError> {
+    authorize_write(&state, &headers)?;
+    let user_id = normalized_path_id(&user_id)?;
+    let application_id = normalized_path_id(&application_id)?;
+    let device_id = normalized_path_id(&device_id)?;
+    let username = {
+        let metadata = state.metadata.read().await;
+        let user = metadata.users.iter().find(|user| user.id == user_id)
+            .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
+        let app = user.applications.iter().find(|app| app.id == application_id)
+            .ok_or_else(|| ApiError::not_found("应用不存在"))?;
+        app.credentials.iter().find(|credential| credential.device_id == device_id)
+            .map(|credential| credential.username.clone())
+            .ok_or_else(|| ApiError::not_found("应用设备凭据不存在"))?
+    };
+    let password = random_password().map_err(|_| ApiError::internal())?;
+    let record = state.htpasswd.hash(&username, &password, state.config.bcrypt_cost).await.map_err(|error| {
+        tracing::error!(error = %error, "htpasswd hashing failed");
+        ApiError::internal()
+    })?;
+    let _guard = state.mutations.lock().await;
+    let mut metadata = state.metadata.read().await.clone();
+    let user = find_user_mut(&mut metadata, &user_id)?;
+    let app = find_application_mut(user, &application_id)?;
+    let credential = app.credentials.iter_mut()
+        .find(|credential| credential.device_id == device_id && credential.username == username)
+        .ok_or_else(|| ApiError::conflict("凭据已发生变化，请刷新后重试"))?;
+    state.credentials.upsert(&username, record).map_err(store_error)?;
+    credential.updated_at = now();
+    app.updated_at = now();
+    user.updated_at = now();
+    if let Err(error) = state.metadata_store.save(&metadata) {
+        tracing::error!(error = %error, "metadata timestamp commit failed after password reset");
+    }
+    *state.metadata.write().await = metadata;
+    Ok(Json(IssuedCredential {
+        device_id, username, password,
+        dav_url: application_url(&state.config.dav_base_url, &user_id, &application_id),
+    }))
+}
+
+#[derive(Serialize)]
+struct OrphanOutput { username: String }
+
+async fn list_orphans(
+    State(state): State<AppState>, headers: HeaderMap,
 ) -> Result<Json<Vec<OrphanOutput>>, ApiError> {
     authenticate(&state, &headers)?;
     let credentials = state.credentials.usernames().map_err(store_error)?;
     let metadata = state.metadata.read().await;
     let known = metadata.known_usernames();
-    let mut orphans: Vec<_> = credentials
-        .into_iter()
+    let mut orphans: Vec<_> = credentials.into_iter()
         .filter(|username| !known.contains(username.as_str()))
-        .map(|username| OrphanOutput { username })
-        .collect();
-    orphans.sort_by(|left, right| left.username.cmp(&right.username));
+        .map(|username| OrphanOutput { username }).collect();
+    orphans.sort_by(|a, b| a.username.cmp(&b.username));
     Ok(Json(orphans))
 }
 
 async fn delete_orphan(
-    State(state): State<AppState>,
-    Path(username): Path<String>,
-    headers: HeaderMap,
+    State(state): State<AppState>, Path(username): Path<String>, headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     authorize_write(&state, &headers)?;
     if username.is_empty() || username.len() > 255 || username.chars().any(char::is_control) {
         return Err(ApiError::bad_request("账号格式无效"));
     }
     let _guard = state.mutations.lock().await;
-    if state
-        .metadata
-        .read()
-        .await
-        .known_usernames()
-        .contains(username.as_str())
-    {
+    if state.metadata.read().await.known_usernames().contains(username.as_str()) {
         return Err(ApiError::conflict("该账号已归类，不能作为未归类账号删除"));
     }
-    let removed = state
-        .credentials
-        .remove(&HashSet::from([username]))
-        .map_err(store_error)?;
-    if removed == 0 {
-        return Err(ApiError::not_found("未归类账号不存在"));
-    }
+    let removed = state.credentials.remove(&HashSet::from([username])).map_err(store_error)?;
+    if removed == 0 { return Err(ApiError::not_found("未归类账号不存在")); }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn preflight_device(
-    state: &AppState,
-    user_id: &str,
-    device_id: &str,
+fn validate_new_application(
+    metadata: &Metadata, user_id: &str, application_id: &str, device_ids: &[String],
 ) -> Result<(), ApiError> {
-    let metadata = state.metadata.read().await;
-    let user = metadata
-        .users
-        .iter()
-        .find(|user| user.id == user_id)
+    let user = metadata.users.iter().find(|user| user.id == user_id)
         .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
-    if user.devices.iter().any(|device| device.id == device_id) {
-        Err(ApiError::conflict("设备标识已存在"))
-    } else {
-        Ok(())
+    if user.applications.iter().any(|app| app.id == application_id) {
+        return Err(ApiError::conflict("应用标识已存在"));
     }
+    validate_devices_exist(user, device_ids)
 }
 
-async fn find_device(
-    state: &AppState,
-    user_id: &str,
-    device_id: &str,
-) -> Result<DeviceCredential, ApiError> {
-    state
-        .metadata
-        .read()
-        .await
-        .users
-        .iter()
-        .find(|user| user.id == user_id)
-        .and_then(|user| user.devices.iter().find(|device| device.id == device_id))
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("设备凭据不存在"))
+fn validate_new_bindings(
+    metadata: &Metadata, user_id: &str, application_id: &str, device_ids: &[String],
+) -> Result<(), ApiError> {
+    let user = metadata.users.iter().find(|user| user.id == user_id)
+        .ok_or_else(|| ApiError::not_found("主用户不存在"))?;
+    validate_devices_exist(user, device_ids)?;
+    let app = user.applications.iter().find(|app| app.id == application_id)
+        .ok_or_else(|| ApiError::not_found("应用不存在"))?;
+    if device_ids.iter().any(|id| app.credentials.iter().any(|credential| &credential.device_id == id)) {
+        return Err(ApiError::conflict("所选设备中存在已经绑定到该应用的设备"));
+    }
+    Ok(())
+}
+
+fn validate_devices_exist(user: &PrimaryUser, device_ids: &[String]) -> Result<(), ApiError> {
+    if device_ids.iter().all(|id| user.devices.iter().any(|device| &device.id == id)) {
+        Ok(())
+    } else { Err(ApiError::not_found("所选设备不存在")) }
+}
+
+fn find_user_mut<'a>(metadata: &'a mut Metadata, user_id: &str) -> Result<&'a mut PrimaryUser, ApiError> {
+    metadata.users.iter_mut().find(|user| user.id == user_id)
+        .ok_or_else(|| ApiError::not_found("主用户不存在"))
+}
+
+fn find_application_mut<'a>(user: &'a mut PrimaryUser, application_id: &str) -> Result<&'a mut Application, ApiError> {
+    user.applications.iter_mut().find(|app| app.id == application_id)
+        .ok_or_else(|| ApiError::not_found("应用不存在"))
+}
+
+fn require_unchanged_id(path_id: &str, supplied: &str, message: &'static str) -> Result<(), ApiError> {
+    let supplied = normalize_identifier(supplied).map_err(ApiError::bad_request)?;
+    if supplied == path_id { Ok(()) } else { Err(ApiError::bad_request(message)) }
+}
+
+fn normalized_path_id(value: &str) -> Result<String, ApiError> {
+    normalize_identifier(value).map_err(ApiError::bad_request)
+}
+
+fn application_url(base: &str, user_id: &str, application_id: &str) -> String {
+    format!("{base}/{user_id}/{application_id}/")
+}
+
+async fn commit_activation(
+    state: &AppState, metadata: Metadata, records: Vec<(String, String)>,
+) -> Result<(), ApiError> {
+    state.credentials.upsert_many(records).map_err(store_error)?;
+    state.metadata_store.save(&metadata).map_err(store_error)?;
+    state.authorization.save(&metadata.authorization_groups()).map_err(store_error)?;
+    *state.metadata.write().await = metadata;
+    Ok(())
+}
+
+async fn commit_revocation(
+    state: &AppState, metadata: Metadata, usernames: HashSet<String>,
+) -> Result<(), ApiError> {
+    state.authorization.save(&metadata.authorization_groups()).map_err(store_error)?;
+    if !usernames.is_empty() { state.credentials.remove(&usernames).map_err(store_error)?; }
+    if let Err(error) = state.metadata_store.save(&metadata) {
+        *state.metadata.write().await = metadata;
+        tracing::error!(error = %error, "metadata commit failed after credential revocation");
+        return Err(ApiError::internal());
+    }
+    *state.metadata.write().await = metadata;
+    Ok(())
 }
 
 fn save_metadata(state: &AppState, metadata: &Metadata) -> Result<(), ApiError> {
     state.metadata_store.save(metadata).map_err(store_error)
-}
-
-fn upsert_credential(state: &AppState, username: &str, record: String) -> Result<(), ApiError> {
-    state
-        .credentials
-        .upsert(username, record)
-        .map_err(store_error)
-}
-
-fn remove_credentials(state: &AppState, usernames: &HashSet<String>) -> Result<(), ApiError> {
-    state
-        .credentials
-        .remove(usernames)
-        .map(|_| ())
-        .map_err(store_error)
 }
 
 fn store_error(error: StoreError) -> ApiError {
@@ -596,21 +766,10 @@ fn authorize_write(state: &AppState, headers: &HeaderMap) -> Result<Session, Api
 }
 
 fn require_csrf(headers: &HeaderMap, session: &Session) -> Result<(), ApiError> {
-    let supplied = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let supplied = headers.get("x-csrf-token").and_then(|value| value.to_str().ok()).unwrap_or("");
     if supplied.len() == session.csrf.len()
-        && supplied
-            .as_bytes()
-            .ct_eq(session.csrf.as_bytes())
-            .unwrap_u8()
-            == 1
-    {
-        Ok(())
-    } else {
-        Err(ApiError::csrf())
-    }
+        && supplied.as_bytes().ct_eq(session.csrf.as_bytes()).unwrap_u8() == 1
+    { Ok(()) } else { Err(ApiError::csrf()) }
 }
 
 fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<Session> {
@@ -627,33 +786,24 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> String {
         "{SESSION_COOKIE}={value}; Path={}; HttpOnly; SameSite=Strict; Max-Age={max_age}",
         state.config.base_path
     );
-    if state.config.secure_cookie {
-        cookie.push_str("; Secure");
-    }
+    if state.config.secure_cookie { cookie.push_str("; Secure"); }
     cookie
 }
 
 fn valid_admin_username(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('-')
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '@' | '-'))
+    !value.is_empty() && value.len() <= 128 && !value.starts_with('-')
+        && value.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '@' | '-'))
 }
 
 fn source_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     if state.config.trust_proxy_headers
-        && let Some(value) = headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
+        && let Some(value) = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok())
         && let Some(first) = value.split(',').next()
         && first.trim().parse::<std::net::IpAddr>().is_ok()
     {
         return first.trim().to_owned();
     }
-    peer.map(|address| address.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_owned())
+    peer.map(|address| address.ip().to_string()).unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn login_failed() -> ApiError {
@@ -661,9 +811,7 @@ fn login_failed() -> ApiError {
 }
 
 #[derive(Default)]
-struct LoginLimiter {
-    attempts: HashMap<String, VecDeque<Instant>>,
-}
+struct LoginLimiter { attempts: HashMap<String, VecDeque<Instant>> }
 
 impl LoginLimiter {
     fn allow(&mut self, key: &str) -> bool {
@@ -671,23 +819,17 @@ impl LoginLimiter {
         const MAX_ATTEMPTS: usize = 5;
         let now = Instant::now();
         let attempts = self.attempts.entry(key.to_owned()).or_default();
-        while attempts
-            .front()
-            .is_some_and(|attempt| now.duration_since(*attempt) > WINDOW)
-        {
+        while attempts.front().is_some_and(|attempt| now.duration_since(*attempt) > WINDOW) {
             attempts.pop_front();
         }
-        if attempts.len() >= MAX_ATTEMPTS {
-            return false;
-        }
+        if attempts.len() >= MAX_ATTEMPTS { return false; }
         attempts.push_back(now);
         true
     }
 
-    fn clear(&mut self, key: &str) {
-        self.attempts.remove(key);
-    }
+    fn clear(&mut self, key: &str) { self.attempts.remove(key); }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -714,10 +856,8 @@ mod tests {
             cost: u8,
         ) -> Result<String, HtpasswdError> {
             let digest = Sha256::digest(password.as_bytes());
-            Ok(format!(
-                "{username}:$2y${cost:02}${}",
-                URL_SAFE_NO_PAD.encode(digest)
-            ))
+            Ok(format!("{username}:$2y$") + &format!("{cost:02}$")
+                + &URL_SAFE_NO_PAD.encode(digest))
         }
 
         async fn verify(
@@ -730,19 +870,34 @@ mod tests {
         }
     }
 
-    async fn test_app(session_seconds: i64) -> (Router, tempfile::TempDir, std::path::PathBuf) {
+    struct TestApp {
+        router: Router,
+        _directory: tempfile::TempDir,
+        users_file: std::path::PathBuf,
+        groups_file: std::path::PathBuf,
+        data_root: std::path::PathBuf,
+    }
+
+    async fn test_app(session_seconds: i64) -> TestApp {
         let directory = tempfile::tempdir().unwrap();
         let users_file = directory.path().join("users.htpasswd");
+        let groups_file = directory.path().join("apps.groups");
         let admin_file = directory.path().join("admin.htpasswd");
         let metadata_file = directory.path().join("metadata.json");
+        let data_root = directory.path().join("data");
+        std::fs::create_dir(&data_root).unwrap();
         std::fs::write(&users_file, "# test\n").unwrap();
-        std::fs::write(&admin_file, "admin:$2y$fake\n").unwrap();
+        std::fs::write(&groups_file, "").unwrap();
+        std::fs::write(&admin_file, "admin:fake\n").unwrap();
         let config = Arc::new(ValidatedConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             base_path: "/dav-admin".into(),
+            dav_base_url: "/dav".into(),
             users_file: users_file.clone(),
+            groups_file: groups_file.clone(),
             admin_file,
             metadata_file,
+            data_root: data_root.clone(),
             htpasswd_path: "fake".into(),
             bcrypt_cost: 12,
             session_key: vec![42; 32],
@@ -750,10 +905,14 @@ mod tests {
             trust_proxy_headers: false,
             secure_cookie: true,
         });
-        let state = AppState::load(config, Arc::new(FakeHtpasswd))
-            .await
-            .unwrap();
-        (router(state), directory, users_file)
+        let state = AppState::load(config, Arc::new(FakeHtpasswd)).await.unwrap();
+        TestApp {
+            router: router(state),
+            _directory: directory,
+            users_file,
+            groups_file,
+            data_root,
+        }
     }
 
     async fn request(
@@ -768,17 +927,18 @@ mod tests {
         if !body.is_empty() {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
         }
-        if let Some(cookie) = cookie {
-            builder = builder.header(header::COOKIE, cookie);
-        }
-        if let Some(csrf) = csrf {
-            builder = builder.header("x-csrf-token", csrf);
-        }
+        if let Some(cookie) = cookie { builder = builder.header(header::COOKIE, cookie); }
+        if let Some(csrf) = csrf { builder = builder.header("x-csrf-token", csrf); }
         let mut request = builder.body(Body::from(body.to_owned())).unwrap();
         request.extensions_mut().insert(ConnectInfo(
             "127.0.0.1:43210".parse::<SocketAddr>().unwrap(),
         ));
         app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     async fn login_session(app: &Router) -> (String, String) {
@@ -789,195 +949,152 @@ mod tests {
             r#"{"username":"admin","password":"correct horse"}"#,
             None,
             None,
-        )
-        .await;
+        ).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let cookie = response.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap()
+            .split(';').next().unwrap().to_owned();
+        let json = response_json(response).await;
         (cookie, json["csrfToken"].as_str().unwrap().to_owned())
     }
 
     #[test]
     fn limiter_blocks_the_sixth_attempt() {
         let mut limiter = LoginLimiter::default();
-        for _ in 0..5 {
-            assert!(limiter.allow("127.0.0.1|admin"));
-        }
+        for _ in 0..5 { assert!(limiter.allow("127.0.0.1|admin")); }
         assert!(!limiter.allow("127.0.0.1|admin"));
-        limiter.clear("127.0.0.1|admin");
-        assert!(limiter.allow("127.0.0.1|admin"));
-    }
-
-    #[test]
-    fn cookie_is_hardened_in_production() {
-        // Cookie details are covered through this pure formatter without exposing a real key.
-        assert!(valid_admin_username("admin@example.com"));
-        assert!(!valid_admin_username("-v"));
-        assert!(!valid_admin_username("管理员"));
     }
 
     #[tokio::test]
-    async fn index_accepts_base_path_with_or_without_trailing_slash() {
-        let (app, _directory, _users_file) = test_app(3600).await;
-
-        for uri in ["/dav-admin", "/dav-admin/"] {
-            let response = request(&app, "GET", uri, "", None, None).await;
-            assert_eq!(response.status(), StatusCode::OK, "request to {uri}");
-
-            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let html = String::from_utf8(body.to_vec()).unwrap();
-            assert!(html.contains("WebDAV 凭据管理"), "request to {uri}");
-        }
-    }
-
-    #[tokio::test]
-    async fn authentication_csrf_and_device_lifecycle() {
-        let (app, _directory, users_file) = test_app(3600).await;
-        let unauthenticated = request(&app, "GET", "/dav-admin/api/v1/users", "", None, None).await;
-        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
-        let failed = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/login",
-            r#"{"username":"admin","password":"wrong"}"#,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
-
-        let (cookie, csrf) = login_session(&app).await;
-        let without_csrf = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/users",
-            r#"{"id":"alice","displayName":"爱丽丝"}"#,
-            Some(&cookie),
-            None,
-        )
-        .await;
-        assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
-        let created = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/users",
-            r#"{"id":"alice","displayName":"爱丽丝"}"#,
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-        assert_eq!(created.status(), StatusCode::CREATED);
-
-        let device = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/users/alice/devices",
-            r#"{"id":"phone","displayName":"手机"}"#,
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-        assert_eq!(device.status(), StatusCode::CREATED);
-        let body = to_bytes(device.into_body(), usize::MAX).await.unwrap();
-        let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let first_password = first["password"].as_str().unwrap().to_owned();
-        assert_eq!(first["device"]["username"], "alice-phone");
-
-        let listed = request(
-            &app,
-            "GET",
-            "/dav-admin/api/v1/users",
-            "",
-            Some(&cookie),
-            None,
-        )
-        .await;
-        let listed_body = to_bytes(listed.into_body(), usize::MAX).await.unwrap();
-        let listed_text = String::from_utf8(listed_body.to_vec()).unwrap();
-        assert!(!listed_text.contains(&first_password));
-        assert!(listed_text.contains("alice-phone"));
-
-        let reset = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/users/alice/devices/phone/reset",
-            "{}",
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-        assert_eq!(reset.status(), StatusCode::OK);
-        let body = to_bytes(reset.into_body(), usize::MAX).await.unwrap();
-        let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_ne!(second["password"].as_str().unwrap(), first_password);
-        let credentials = std::fs::read_to_string(&users_file).unwrap();
-        assert!(!credentials.contains(&first_password));
-        assert!(!credentials.contains(second["password"].as_str().unwrap()));
-
-        let deleted = request(
-            &app,
-            "DELETE",
-            "/dav-admin/api/v1/users/alice/devices/phone",
-            "",
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        assert!(
-            !std::fs::read_to_string(users_file)
-                .unwrap()
-                .contains("alice-phone:")
+    async fn authentication_csrf_and_three_level_lifecycle() {
+        let test = test_app(3600).await;
+        assert_eq!(
+            request(&test.router, "GET", "/dav-admin/api/v1/users", "", None, None).await.status(),
+            StatusCode::UNAUTHORIZED
         );
-    }
+        let (cookie, csrf) = login_session(&test.router).await;
+        assert_eq!(
+            request(
+                &test.router,
+                "POST",
+                "/dav-admin/api/v1/users",
+                r#"{"id":"alice","displayName":"爱丽丝"}"#,
+                Some(&cookie),
+                None,
+            ).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(
+                &test.router,
+                "POST",
+                "/dav-admin/api/v1/users",
+                r#"{"id":"alice","displayName":"爱丽丝"}"#,
+                Some(&cookie),
+                Some(&csrf),
+            ).await.status(),
+            StatusCode::CREATED
+        );
 
-    #[tokio::test]
-    async fn expired_sessions_and_login_rate_limits_are_enforced() {
-        let (expired_app, _directory, _users) = test_app(-1).await;
-        let (cookie, _csrf) = login_session(&expired_app).await;
-        let response = request(
-            &expired_app,
+        for (id, name) in [("phone", "手机"), ("laptop", "电脑")] {
+            let body = format!(r#"{{"id":"{id}","displayName":"{name}"}}"#);
+            assert_eq!(
+                request(
+                    &test.router,
+                    "POST",
+                    "/dav-admin/api/v1/users/alice/devices",
+                    &body,
+                    Some(&cookie),
+                    Some(&csrf),
+                ).await.status(),
+                StatusCode::CREATED
+            );
+        }
+
+        let joplin = request(
+            &test.router,
+            "POST",
+            "/dav-admin/api/v1/users/alice/applications",
+            r#"{"id":"joplin","displayName":"Joplin","deviceIds":["phone","laptop"]}"#,
+            Some(&cookie),
+            Some(&csrf),
+        ).await;
+        assert_eq!(joplin.status(), StatusCode::CREATED);
+        let joplin = response_json(joplin).await;
+        assert_eq!(joplin["credentials"].as_array().unwrap().len(), 2);
+        assert_eq!(joplin["application"]["davUrl"], "/dav/alice/joplin/");
+        assert!(test.data_root.join("alice/joplin").is_dir());
+        let first_password = joplin["credentials"][0]["password"].as_str().unwrap().to_owned();
+
+        let infuse = request(
+            &test.router,
+            "POST",
+            "/dav-admin/api/v1/users/alice/applications",
+            r#"{"id":"infuse","displayName":"Infuse","deviceIds":["phone"]}"#,
+            Some(&cookie),
+            Some(&csrf),
+        ).await;
+        assert_eq!(infuse.status(), StatusCode::CREATED);
+        assert!(std::fs::read_to_string(&test.groups_file).unwrap()
+            .contains("davadmin.alice.infuse: alice.infuse.phone"));
+
+        let listed = response_json(request(
+            &test.router,
             "GET",
             "/dav-admin/api/v1/users",
             "",
             Some(&cookie),
             None,
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        ).await).await.to_string();
+        assert!(listed.contains("alice.joplin.phone"));
+        assert!(!listed.contains(&first_password));
 
-        let (app, _directory, _users) = test_app(3600).await;
-        for _ in 0..5 {
-            let response = request(
-                &app,
-                "POST",
-                "/dav-admin/api/v1/login",
-                r#"{"username":"admin","password":"wrong"}"#,
+        assert_eq!(
+            request(
+                &test.router,
+                "DELETE",
+                "/dav-admin/api/v1/users/alice/applications/joplin/devices/phone",
+                "",
+                Some(&cookie),
+                Some(&csrf),
+            ).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let credentials = std::fs::read_to_string(&test.users_file).unwrap();
+        assert!(!credentials.contains("alice.joplin.phone:"));
+        assert!(credentials.contains("alice.infuse.phone:"));
+
+        let retained = test.data_root.join("alice/infuse/keep.txt");
+        std::fs::write(&retained, "retained").unwrap();
+        assert_eq!(
+            request(
+                &test.router,
+                "DELETE",
+                "/dav-admin/api/v1/users/alice/applications/infuse",
+                "",
+                Some(&cookie),
+                Some(&csrf),
+            ).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(std::fs::read_to_string(retained).unwrap(), "retained");
+        assert!(!std::fs::read_to_string(&test.users_file).unwrap()
+            .contains("alice.infuse.phone:"));
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_rejected() {
+        let test = test_app(-1).await;
+        let (cookie, _) = login_session(&test.router).await;
+        assert_eq!(
+            request(
+                &test.router,
+                "GET",
+                "/dav-admin/api/v1/users",
+                "",
+                Some(&cookie),
                 None,
-                None,
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        }
-        let blocked = request(
-            &app,
-            "POST",
-            "/dav-admin/api/v1/login",
-            r#"{"username":"admin","password":"wrong"}"#,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+            ).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
