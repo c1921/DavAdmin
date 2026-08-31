@@ -1,0 +1,435 @@
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+use fs2::FileExt;
+use tempfile::NamedTempFile;
+use thiserror::Error;
+
+use crate::model::{Metadata, SCHEMA_VERSION};
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("凭据或元数据文件无法访问")]
+    Io(#[from] std::io::Error),
+    #[error("密码文件格式损坏")]
+    CorruptCredentials,
+    #[error("元数据格式损坏或版本不受支持")]
+    CorruptMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialLine {
+    Record { username: String, raw: String },
+    Other(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CredentialDocument {
+    lines: Vec<CredentialLine>,
+}
+
+impl CredentialDocument {
+    fn parse(content: &str) -> Result<Self, StoreError> {
+        let mut lines = Vec::new();
+        for raw in content.lines() {
+            if raw.trim().is_empty() || raw.trim_start().starts_with('#') {
+                lines.push(CredentialLine::Other(raw.to_owned()));
+                continue;
+            }
+            let (username, hash) = raw.split_once(':').ok_or(StoreError::CorruptCredentials)?;
+            if username.is_empty()
+                || username.chars().any(|ch| ch.is_control())
+                || hash.is_empty()
+                || hash.chars().any(|ch| ch.is_control())
+            {
+                return Err(StoreError::CorruptCredentials);
+            }
+            lines.push(CredentialLine::Record {
+                username: username.to_owned(),
+                raw: raw.to_owned(),
+            });
+        }
+        Ok(Self { lines })
+    }
+
+    fn usernames(&self) -> HashSet<String> {
+        self.lines
+            .iter()
+            .filter_map(|line| match line {
+                CredentialLine::Record { username, .. } => Some(username.clone()),
+                CredentialLine::Other(_) => None,
+            })
+            .collect()
+    }
+
+    fn upsert(&mut self, username: &str, record: String) {
+        let first = self.lines.iter().position(|line| {
+            matches!(line, CredentialLine::Record { username: candidate, .. } if candidate == username)
+        });
+        self.lines.retain(|line| {
+            !matches!(line, CredentialLine::Record { username: candidate, .. } if candidate == username)
+        });
+        let line = CredentialLine::Record {
+            username: username.to_owned(),
+            raw: record,
+        };
+        if let Some(index) = first {
+            self.lines.insert(index.min(self.lines.len()), line);
+        } else {
+            self.lines.push(line);
+        }
+    }
+
+    fn remove(&mut self, usernames: &HashSet<String>) -> usize {
+        let before = self.lines.len();
+        self.lines.retain(|line| {
+            !matches!(line, CredentialLine::Record { username, .. } if usernames.contains(username))
+        });
+        before - self.lines.len()
+    }
+
+    fn serialize(&self) -> String {
+        if self.lines.is_empty() {
+            return String::new();
+        }
+        let mut output = self
+            .lines
+            .iter()
+            .map(|line| match line {
+                CredentialLine::Record { raw, .. } | CredentialLine::Other(raw) => raw.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        output.push('\n');
+        output
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CredentialStore {
+    path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl CredentialStore {
+    pub fn new(path: PathBuf) -> Self {
+        let lock_path = sibling_lock_path(&path);
+        Self { path, lock_path }
+    }
+
+    pub fn usernames(&self) -> Result<HashSet<String>, StoreError> {
+        let _lock = FileLock::shared(&self.lock_path)?;
+        Ok(self.read_document()?.usernames())
+    }
+
+    pub fn upsert(&self, username: &str, record: String) -> Result<(), StoreError> {
+        validate_record(username, &record)?;
+        let _lock = FileLock::exclusive(&self.lock_path)?;
+        let mut document = self.read_document()?;
+        document.upsert(username, record);
+        atomic_write(&self.path, document.serialize().as_bytes(), true)
+    }
+
+    pub fn remove(&self, usernames: &HashSet<String>) -> Result<usize, StoreError> {
+        let _lock = FileLock::exclusive(&self.lock_path)?;
+        let mut document = self.read_document()?;
+        let removed = document.remove(usernames);
+        if removed > 0 {
+            atomic_write(&self.path, document.serialize().as_bytes(), true)?;
+        }
+        Ok(removed)
+    }
+
+    fn read_document(&self) -> Result<CredentialDocument, StoreError> {
+        let mut content = String::new();
+        File::open(&self.path)?.read_to_string(&mut content)?;
+        CredentialDocument::parse(&content)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MetadataStore {
+    path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl MetadataStore {
+    pub fn new(path: PathBuf) -> Self {
+        let lock_path = sibling_lock_path(&path);
+        Self { path, lock_path }
+    }
+
+    pub fn load(&self) -> Result<Metadata, StoreError> {
+        let _lock = FileLock::shared(&self.lock_path)?;
+        if !self.path.exists() {
+            return Ok(Metadata::default());
+        }
+        let content = fs::read(&self.path)?;
+        let metadata: Metadata =
+            serde_json::from_slice(&content).map_err(|_| StoreError::CorruptMetadata)?;
+        if metadata.schema_version != SCHEMA_VERSION {
+            return Err(StoreError::CorruptMetadata);
+        }
+        Ok(metadata)
+    }
+
+    pub fn save(&self, metadata: &Metadata) -> Result<(), StoreError> {
+        let _lock = FileLock::exclusive(&self.lock_path)?;
+        let mut content =
+            serde_json::to_vec_pretty(metadata).map_err(|_| StoreError::CorruptMetadata)?;
+        content.push(b'\n');
+        atomic_write(&self.path, &content, self.path.exists())
+    }
+}
+
+struct FileLock(File);
+
+impl FileLock {
+    fn shared(path: &Path) -> Result<Self, StoreError> {
+        let file = open_lock(path)?;
+        file.lock_shared()?;
+        Ok(Self(file))
+    }
+
+    fn exclusive(path: &Path) -> Result<Self, StoreError> {
+        let file = open_lock(path)?;
+        file.lock_exclusive()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_lock(path: &Path) -> Result<File, StoreError> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
+fn sibling_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("davadmin");
+    path.with_file_name(format!(".{name}.lock"))
+}
+
+fn validate_record(username: &str, record: &str) -> Result<(), StoreError> {
+    if record.starts_with(&format!("{username}:")) && !record.contains(['\r', '\n']) {
+        Ok(())
+    } else {
+        Err(StoreError::CorruptCredentials)
+    }
+}
+
+fn atomic_write(
+    path: &Path,
+    contents: &[u8],
+    preserve_permissions: bool,
+) -> Result<(), StoreError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let permissions = preserve_permissions
+        .then(|| fs::metadata(path).map(|item| item.permissions()))
+        .transpose()?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(contents)?;
+    temp.flush()?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
+    } else {
+        set_private_permissions(temp.as_file())?;
+    }
+    temp.as_file().sync_all()?;
+    let source = temp
+        .into_temp_path()
+        .keep()
+        .map_err(|error| StoreError::Io(error.error))?;
+    if let Err(error) = replace_file(&source, path) {
+        let _ = fs::remove_file(&source);
+        return Err(StoreError::Io(error));
+    }
+    if let Ok(directory) = File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_permissions(file: &File) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_file: &File) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn parsing_deduplicates_and_preserves_comments() {
+        let mut doc = CredentialDocument::parse(
+            "# managed elsewhere\nalice:old\nbob:hash\nalice:duplicate\n",
+        )
+        .unwrap();
+        doc.upsert("alice", "alice:new".into());
+        assert_eq!(
+            doc.serialize(),
+            "# managed elsewhere\nalice:new\nbob:hash\n"
+        );
+    }
+
+    #[test]
+    fn credential_store_updates_and_removes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.htpasswd");
+        fs::write(&path, "# note\nold:hash\n").unwrap();
+        let store = CredentialStore::new(path.clone());
+        store.upsert("phone", "phone:$2y$12$fake".into()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# note\nold:hash\nphone:$2y$12$fake\n"
+        );
+        store.remove(&HashSet::from(["old".to_owned()])).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# note\nphone:$2y$12$fake\n"
+        );
+    }
+
+    #[test]
+    fn reconciliation_never_reactivates_missing_credentials() {
+        use crate::model::{DeviceCredential, PrimaryUser};
+        let timestamp = "2026-01-01T00:00:00Z".to_owned();
+        let mut metadata = Metadata {
+            schema_version: SCHEMA_VERSION,
+            users: vec![PrimaryUser {
+                id: "alice".into(),
+                display_name: "Alice".into(),
+                created_at: timestamp.clone(),
+                updated_at: timestamp.clone(),
+                devices: vec![DeviceCredential {
+                    id: "phone".into(),
+                    display_name: "Phone".into(),
+                    username: "alice-phone".into(),
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp,
+                }],
+            }],
+        };
+        assert_eq!(metadata.reconcile(&HashSet::new()), 1);
+        assert!(metadata.users[0].devices.is_empty());
+    }
+
+    #[test]
+    fn corrupt_files_are_rejected_without_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.htpasswd");
+        fs::write(&path, "valid:hash\nthis line is broken\n").unwrap();
+        let original = fs::read(&path).unwrap();
+        let store = CredentialStore::new(path.clone());
+        assert!(matches!(
+            store.usernames(),
+            Err(StoreError::CorruptCredentials)
+        ));
+        assert!(matches!(
+            store.upsert("new", "new:$2y$12$fake".into()),
+            Err(StoreError::CorruptCredentials)
+        ));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn concurrent_updates_do_not_lose_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.htpasswd");
+        fs::write(&path, "# shared\n").unwrap();
+        let store = Arc::new(CredentialStore::new(path));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let username = format!("device-{index}");
+                    store
+                        .upsert(&username, format!("{username}:$2y$12$fake"))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let usernames = store.usernames().unwrap();
+        assert_eq!(usernames.len(), 8);
+        for index in 0..8 {
+            assert!(usernames.contains(&format!("device-{index}")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_permissions_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.htpasswd");
+        fs::write(&path, "old:hash\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        CredentialStore::new(path.clone())
+            .upsert("new", "new:$2y$12$fake".into())
+            .unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+}
