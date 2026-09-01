@@ -29,6 +29,8 @@ pub struct Config {
     pub data_root: PathBuf,
     #[arg(long, env = "DAVADMIN_HTPASSWD", default_value = "/usr/bin/htpasswd")]
     pub htpasswd_path: PathBuf,
+    #[arg(long, env = "DAVADMIN_APACHE_CONFIG_DIR", default_value = "/etc/apache2")]
+    pub apache_config_dir: PathBuf,
     #[arg(long, env = "DAVADMIN_BCRYPT_COST", default_value_t = 12)]
     pub bcrypt_cost: u8,
     #[arg(long, env = "DAVADMIN_SESSION_KEY_FILE", default_value = "/etc/webdav/session.key")]
@@ -52,6 +54,7 @@ pub struct ValidatedConfig {
     pub metadata_file: PathBuf,
     pub data_root: PathBuf,
     pub htpasswd_path: PathBuf,
+    pub apache_config_dir: PathBuf,
     pub bcrypt_cost: u8,
     pub session_key: Vec<u8>,
     pub session_seconds: i64,
@@ -116,6 +119,7 @@ impl Config {
             metadata_file: self.metadata_file,
             data_root: self.data_root,
             htpasswd_path: self.htpasswd_path,
+            apache_config_dir: self.apache_config_dir,
             bcrypt_cost: self.bcrypt_cost,
             session_key,
             session_seconds: (self.session_hours * 3600) as i64,

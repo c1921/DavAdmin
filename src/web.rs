@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, RwLock};
 use tower_http::trace::TraceLayer;
 
 use crate::{
+    apache::{EnvironmentReport, check_environment},
     assets,
     config::ValidatedConfig,
     error::ApiError,
@@ -89,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/app.css", get(css))
         .route("/assets/app.js", get(js))
         .route("/api/v1/session", get(session_status))
+        .route("/api/v1/environment", get(environment))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/users", get(list_users).post(create_user))
@@ -142,6 +144,14 @@ struct SessionStatus {
 async fn session_status(State(state): State<AppState>, headers: HeaderMap) -> Json<SessionStatus> {
     let session = session_from_headers(&state, &headers);
     Json(SessionStatus { authenticated: session.is_some(), csrf_token: session.map(|value| value.csrf) })
+}
+
+async fn environment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<EnvironmentReport>, ApiError> {
+    authenticate(&state, &headers)?;
+    Ok(Json(check_environment(&state.config)))
 }
 
 #[derive(Deserialize)]
@@ -876,6 +886,7 @@ mod tests {
         users_file: std::path::PathBuf,
         groups_file: std::path::PathBuf,
         data_root: std::path::PathBuf,
+        apache_config_file: std::path::PathBuf,
     }
 
     async fn test_app(session_seconds: i64) -> TestApp {
@@ -885,10 +896,19 @@ mod tests {
         let admin_file = directory.path().join("admin.htpasswd");
         let metadata_file = directory.path().join("metadata.json");
         let data_root = directory.path().join("data");
+        let apache_config_dir = directory.path().join("apache2");
+        let apache_sites = apache_config_dir.join("sites-enabled");
+        let apache_config_file = apache_sites.join("webdav.conf");
         std::fs::create_dir(&data_root).unwrap();
+        std::fs::create_dir_all(&apache_sites).unwrap();
         std::fs::write(&users_file, "# test\n").unwrap();
         std::fs::write(&groups_file, "").unwrap();
         std::fs::write(&admin_file, "admin:fake\n").unwrap();
+        std::fs::write(&apache_config_file, format!(
+            "AuthUserFile {}\nAuthGroupFile {}\n<LocationMatch x>\nRequire group davadmin.x\n</LocationMatch>\n",
+            users_file.display(),
+            groups_file.display(),
+        )).unwrap();
         let config = Arc::new(ValidatedConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             base_path: "/dav-admin".into(),
@@ -899,6 +919,7 @@ mod tests {
             metadata_file,
             data_root: data_root.clone(),
             htpasswd_path: "fake".into(),
+            apache_config_dir,
             bcrypt_cost: 12,
             session_key: vec![42; 32],
             session_seconds,
@@ -912,6 +933,7 @@ mod tests {
             users_file,
             groups_file,
             data_root,
+            apache_config_file,
         }
     }
 
@@ -1096,5 +1118,48 @@ mod tests {
             ).await.status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn environment_endpoint_rechecks_apache_configuration() {
+        let test = test_app(3600).await;
+        assert_eq!(
+            request(
+                &test.router,
+                "GET",
+                "/dav-admin/api/v1/environment",
+                "",
+                None,
+                None,
+            ).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (cookie, _) = login_session(&test.router).await;
+        let healthy = response_json(request(
+            &test.router,
+            "GET",
+            "/dav-admin/api/v1/environment",
+            "",
+            Some(&cookie),
+            None,
+        ).await).await;
+        assert_eq!(healthy["apache"]["checks"].as_array().unwrap().len(), 3);
+        assert!(healthy["apache"]["warnings"].as_array().unwrap().is_empty());
+
+        std::fs::write(
+            &test.apache_config_file,
+            "AuthUserFile /tmp/wrong.htpasswd\n",
+        ).unwrap();
+        let broken = response_json(request(
+            &test.router,
+            "GET",
+            "/dav-admin/api/v1/environment",
+            "",
+            Some(&cookie),
+            None,
+        ).await).await;
+        assert!(broken["apache"]["warnings"].as_array().unwrap().iter().any(
+            |warning| warning.as_str().unwrap().contains("面板创建的凭据不会生效")
+        ));
     }
 }

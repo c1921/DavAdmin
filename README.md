@@ -53,7 +53,7 @@ cargo build --release
 ```bash
 sudo apt update
 sudo apt install apache2 apache2-utils
-sudo a2enmod dav dav_fs auth_basic authn_file authz_groupfile proxy proxy_http ssl headers
+sudo a2enmod dav dav_fs auth_basic authn_file authz_groupfile proxy proxy_http ssl headers dir
 ```
 
 创建服务账号、配置目录和 WebDAV 数据根目录：
@@ -99,6 +99,28 @@ sudo systemctl reload apache2
 
 示例中的域名和 TLS 证书路径必须按实际环境修改。管理入口默认为 `https://dav.example.com/dav-admin/`，应用 URL 形如 `https://dav.example.com/dav/alice/joplin/`。
 
+## ⚠️ 从 v1 升级到 v2：必须同步 Apache 授权配置
+
+v2 的应用凭据不只依赖 `users.htpasswd`。每个应用还会写入 `apps.groups`，Apache 必须同时加载授权组文件，并通过通配的 `LocationMatch + Require group` 把凭据限制到对应的用户/应用路径。只升级 DavAdmin 二进制、保留 v1 的逐应用 `Location` 配置，会导致面板创建的凭据认证成功后仍被 Apache 静默拒绝为 403。
+
+升级时必须把站点配置同步为 [`deploy/apache-davadmin.conf`](deploy/apache-davadmin.conf) 所示模式，并确认：
+
+1. `AuthUserFile` 指向 `DAVADMIN_USERS_FILE`。
+2. `AuthGroupFile` 指向 `DAVADMIN_GROUPS_FILE`。
+3. 存在覆盖应用路径的 `<LocationMatch>`，其中使用 `Require group` 通配授权。
+
+修改后先执行：
+
+```bash
+sudo apache2ctl configtest
+sudo systemctl reload apache2
+sudo systemctl restart davadmin
+```
+
+DavAdmin 启动时会只读递归扫描 `/etc/apache2/sites-enabled`，并跟进其中显式的 `Include`/`IncludeOptional` 配置。检查是启发式的：失败只写入 WARN，不阻断启动。登录后，`GET /api/v1/environment` 会重新执行检查；任何不一致或配置读取错误都会显示在面板顶部。Apache 配置目录可通过 `DAVADMIN_APACHE_CONFIG_DIR` 调整。
+
+示例配置还设置了 `DirectorySlash Off`，避免 WebDAV 目录的 301 跳转使部分客户端丢失 `Authorization`。另请注意，Apache `mod_dav` 会对带 body 的 `MKCOL` 返回 415（该检查早于目录存在性检查）；clash-verge 等固定发送 XML body 的客户端需要由反向代理按 davstrip 模式剥离 body，或预先创建目录并确保客户端能容忍 405。
+
 ## 配置
 
 命令行参数优先于同名环境变量。
@@ -114,13 +136,14 @@ sudo systemctl reload apache2
 | `--metadata-file` | `DAVADMIN_METADATA_FILE` | `/etc/webdav/metadata.json` | v2 分组元数据 |
 | `--data-root` | `DAVADMIN_DATA_ROOT` | `/srv/webdav` | 自动创建用户/应用目录的数据根目录 |
 | `--htpasswd-path` | `DAVADMIN_HTPASSWD` | `/usr/bin/htpasswd` | 官方工具路径 |
+| `--apache-config-dir` | `DAVADMIN_APACHE_CONFIG_DIR` | `/etc/apache2` | Apache 配置根目录；一致性检查扫描其 `sites-enabled` 子树及显式 Include |
 | `--bcrypt-cost` | `DAVADMIN_BCRYPT_COST` | `12` | bcrypt cost，允许 4–17 |
 | `--session-key-file` | `DAVADMIN_SESSION_KEY_FILE` | `/etc/webdav/session.key` | 至少 32 字节且权限为 0600 |
 | `--session-hours` | `DAVADMIN_SESSION_HOURS` | `8` | 会话时长，允许 1–168 小时 |
 | `--trust-proxy-headers` | `DAVADMIN_TRUST_PROXY_HEADERS` | `false` | 是否信任前置代理的 `X-Forwarded-For` |
 | `--production` | `DAVADMIN_PRODUCTION` | `false` | 启用 Secure Cookie 和生产 URL 校验 |
 
-启动会拒绝缺失、损坏或不可写的密码/授权/元数据目标，拒绝符号链接形式的数据根目录，并拒绝权限过宽的会话密钥。
+启动会拒绝缺失、损坏或不可写的密码/授权/元数据目标，拒绝符号链接形式的数据根目录，并拒绝权限过宽的会话密钥。Apache 一致性检查失败仅产生 WARN 和面板告警，不会阻断启动。
 
 ## 元数据和授权格式
 
@@ -140,6 +163,7 @@ davadmin.alice.joplin: alice.joplin.laptop alice.joplin.phone
 JSON API 位于 `<管理后台基础路径>/api/v1`。
 
 - 会话：`GET /session`、`POST /login`、`POST /logout`
+- 运行环境：`GET /environment`（Apache 配置一致性检查项与告警）
 - 主用户：`GET|POST /users`、`PUT|DELETE /users/{user}`
 - 设备库：
   - `POST /users/{user}/devices`
@@ -153,6 +177,23 @@ JSON API 位于 `<管理后台基础路径>/api/v1`。
   - `POST /users/{user}/applications/{application}/devices/{device}/reset`
   - `POST /users/{user}/applications/{application}/credentials/revoke`
 - 未归类账号：`GET /orphans`、`DELETE /orphans/{username}`
+
+`GET /environment` 返回固定的三项 Apache 检查和当前告警；`warnings` 为空表示启发式检查通过：
+
+```json
+{
+  "apache": {
+    "configDirectory": "/etc/apache2",
+    "checkedFiles": ["/etc/apache2/sites-available/webdav.conf"],
+    "checks": [
+      {"id": "authUserFile", "ok": true, "message": "AuthUserFile 指向 DavAdmin 密码文件 /etc/webdav/users.htpasswd"},
+      {"id": "authGroupFile", "ok": true, "message": "AuthGroupFile 指向 DavAdmin 授权组文件 /etc/webdav/apps.groups"},
+      {"id": "locationMatchRequireGroup", "ok": true, "message": "v2 通配授权（LocationMatch + Require group）已配置"}
+    ],
+    "warnings": []
+  }
+}
+```
 
 创建应用请求：
 

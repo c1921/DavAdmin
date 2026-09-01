@@ -1,4 +1,5 @@
 mod assets;
+mod apache;
 mod config;
 mod error;
 mod htpasswd;
@@ -32,6 +33,10 @@ async fn main() {
 
 async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let validated = Arc::new(config.validate()?);
+    let environment = apache::check_environment(&validated);
+    for warning in &environment.apache.warnings {
+        tracing::warn!(warning, "Apache configuration consistency check failed");
+    }
     let htpasswd = Arc::new(ProcessHtpasswd::new(validated.htpasswd_path.clone()));
     let state = web::AppState::load(validated.clone(), htpasswd).await?;
     let app = web::router(state);
