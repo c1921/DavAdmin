@@ -32,8 +32,20 @@ CONF
 printf '{"schemaVersion":2,"users":[]}\n' >"$workdir/metadata.json"
 printf 'smoke-password\n' | htpasswd -c -i -B -C 12 "$workdir/admin.htpasswd" smoke >/dev/null
 head -c 48 /dev/urandom >"$workdir/session.key"
-chmod 600 "$workdir/session.key" "$workdir/admin.htpasswd" "$workdir/metadata.json" "$workdir/apps.groups"
-chmod 640 "$workdir/users.htpasswd"
+chmod 600 "$workdir/session.key" "$workdir/admin.htpasswd" "$workdir/metadata.json"
+chmod 640 "$workdir/users.htpasswd" "$workdir/apps.groups"
+expected_group=""
+if [[ "$(id -u)" -eq 0 ]]; then
+  for candidate in www-data nogroup nobody; do
+    if getent group "$candidate" >/dev/null 2>&1; then
+      expected_group="$candidate"
+      break
+    fi
+  done
+  if [[ -n "$expected_group" ]]; then
+    chgrp "$expected_group" "$workdir/users.htpasswd" "$workdir/apps.groups"
+  fi
+fi
 
 DAVADMIN_LISTEN=127.0.0.1:18765 \
 DAVADMIN_BASE_PATH=/dav-admin \
@@ -60,5 +72,33 @@ done
 curl --fail --silent http://127.0.0.1:18765/dav-admin/ | grep -q 'WebDAV 凭据管理'
 curl --silent --output /dev/null --write-out '%{http_code}' \
   http://127.0.0.1:18765/dav-admin/api/v1/users | grep -q '^401$'
+
+csrf="$(curl --fail --silent -c "$workdir/cookies.txt" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"smoke","password":"smoke-password"}' \
+  http://127.0.0.1:18765/dav-admin/api/v1/login | sed -n 's/.*"csrfToken":"\([^"]*\)".*/\1/p')"
+[[ -n "$csrf" ]]
+
+curl --fail --silent -b "$workdir/cookies.txt" \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf" \
+  -d '{"id":"alice","displayName":"Alice"}' \
+  http://127.0.0.1:18765/dav-admin/api/v1/users >/dev/null
+curl --fail --silent -b "$workdir/cookies.txt" \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf" \
+  -d '{"id":"phone","displayName":"Phone"}' \
+  http://127.0.0.1:18765/dav-admin/api/v1/users/alice/devices >/dev/null
+curl --fail --silent -b "$workdir/cookies.txt" \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf" \
+  -d '{"id":"joplin","displayName":"Joplin","deviceIds":["phone"]}' \
+  http://127.0.0.1:18765/dav-admin/api/v1/users/alice/applications >/dev/null
+
+[[ "$(stat -c '%a' "$workdir/users.htpasswd")" == "640" ]]
+[[ "$(stat -c '%a' "$workdir/apps.groups")" == "640" ]]
+[[ "$(stat -c '%a' "$workdir/metadata.json")" == "600" ]]
+if [[ -n "$expected_group" ]]; then
+  [[ "$(stat -c '%G' "$workdir/users.htpasswd")" == "$expected_group" ]]
+  [[ "$(stat -c '%G' "$workdir/apps.groups")" == "$expected_group" ]]
+fi
+
 ! grep -q 'Apache configuration consistency check failed' "$workdir/davadmin.log"
 echo "DavAdmin deployment smoke test passed"

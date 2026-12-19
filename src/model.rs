@@ -145,6 +145,46 @@ pub fn now() -> String {
 }
 
 impl Metadata {
+    pub fn validate(&self) -> bool {
+        if self.schema_version != SCHEMA_VERSION {
+            return false;
+        }
+        let mut user_ids = HashSet::new();
+        for user in &self.users {
+            if normalize_identifier(&user.id).as_deref() != Ok(user.id.as_str())
+                || !user_ids.insert(user.id.as_str())
+            {
+                return false;
+            }
+            let mut device_ids = HashSet::new();
+            for device in &user.devices {
+                if normalize_identifier(&device.id).as_deref() != Ok(device.id.as_str())
+                    || !device_ids.insert(device.id.as_str())
+                {
+                    return false;
+                }
+            }
+            let mut app_ids = HashSet::new();
+            for app in &user.applications {
+                if normalize_identifier(&app.id).as_deref() != Ok(app.id.as_str())
+                    || !app_ids.insert(app.id.as_str())
+                {
+                    return false;
+                }
+                let mut cred_devices = HashSet::new();
+                for credential in &app.credentials {
+                    if normalize_identifier(&credential.device_id).as_deref()
+                        != Ok(credential.device_id.as_str())
+                        || !cred_devices.insert(credential.device_id.as_str())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn known_usernames(&self) -> HashSet<&str> {
         self.users.iter().flat_map(|user| user.applications.iter())
             .flat_map(|application| application.credentials.iter())

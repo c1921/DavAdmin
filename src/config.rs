@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -7,6 +7,8 @@ use std::{
 use clap::Parser;
 use tempfile::NamedTempFile;
 use thiserror::Error;
+
+use crate::store;
 
 #[derive(Debug, Clone, Parser)]
 #[command(version, about)]
@@ -78,6 +80,8 @@ pub enum ConfigError {
     MissingFile(&'static str),
     #[error("目标路径不可写: {0}")]
     NotWritable(&'static str),
+    #[error("无法保留 {0} 的所有者/属组；请为所在目录启用 setgid (chmod g+s) 或将服务账号加入目标属组（例如 SupplementaryGroups=www-data）")]
+    CannotPreserveOwnership(&'static str),
     #[error("WebDAV 数据根目录无效")]
     InvalidDataRoot,
     #[error("会话密钥至少需要 32 字节")]
@@ -95,11 +99,11 @@ impl Config {
         if !(1..=168).contains(&self.session_hours) {
             return Err(ConfigError::InvalidSessionDuration);
         }
-        require_file(&self.users_file, "WebDAV 密码文件")?;
-        require_file(&self.groups_file, "WebDAV 授权组文件")?;
-        require_file(&self.admin_file, "管理员密码文件")?;
-        require_file(&self.htpasswd_path, "htpasswd 程序")?;
-        require_file(&self.session_key_file, "会话密钥文件")?;
+        require_readable_file(&self.users_file, "WebDAV 密码文件")?;
+        require_readable_file(&self.groups_file, "WebDAV 授权组文件")?;
+        require_readable_file(&self.admin_file, "管理员密码文件")?;
+        require_executable_file(&self.htpasswd_path, "htpasswd 程序")?;
+        require_readable_file(&self.session_key_file, "会话密钥文件")?;
         ensure_writable_file(&self.users_file, "WebDAV 密码文件")?;
         ensure_writable_file(&self.groups_file, "WebDAV 授权组文件")?;
         ensure_metadata_target(&self.metadata_file)?;
@@ -151,24 +155,51 @@ fn normalize_dav_base_url(value: &str, production: bool) -> Result<String, Confi
     let http = value.starts_with("http://");
     if !root_relative && !https && !http { return Err(ConfigError::InvalidDavBaseUrl); }
     if production && http { return Err(ConfigError::InsecureDavBaseUrl); }
+    if https || http {
+        let rest = value.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() { return Err(ConfigError::InvalidDavBaseUrl); }
+    }
     let normalized = value.trim_end_matches('/');
     if normalized.is_empty() { return Err(ConfigError::InvalidDavBaseUrl); }
     Ok(normalized.to_owned())
 }
 
-fn require_file(path: &Path, label: &'static str) -> Result<(), ConfigError> {
-    if path.is_file() { Ok(()) } else { Err(ConfigError::MissingFile(label)) }
+fn require_readable_file(path: &Path, label: &'static str) -> Result<(), ConfigError> {
+    if !path.is_file() { return Err(ConfigError::MissingFile(label)); }
+    File::open(path).map(|_| ()).map_err(|_| ConfigError::MissingFile(label))
+}
+
+fn require_executable_file(path: &Path, label: &'static str) -> Result<(), ConfigError> {
+    if !path.is_file() { return Err(ConfigError::MissingFile(label)); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).map_err(|_| ConfigError::MissingFile(label))?.permissions().mode();
+        if mode & 0o111 == 0 { return Err(ConfigError::MissingFile(label)); }
+    }
+    Ok(())
 }
 
 fn ensure_writable_file(path: &Path, label: &'static str) -> Result<(), ConfigError> {
-    OpenOptions::new().write(true).open(path).map(|_| ())
-        .map_err(|_| ConfigError::NotWritable(label))
+    OpenOptions::new().write(true).open(path).map_err(|_| ConfigError::NotWritable(label))?;
+    let parent = store::parent_dir(path);
+    let temp = NamedTempFile::new_in(parent).map_err(|_| ConfigError::NotWritable(label))?;
+    let existing = fs::metadata(path).map_err(|_| ConfigError::MissingFile(label))?;
+    store::preserve_ownership(temp.as_file(), &existing)
+        .map_err(|_| ConfigError::CannotPreserveOwnership(label))?;
+    Ok(())
 }
 
 fn ensure_metadata_target(path: &Path) -> Result<(), ConfigError> {
-    if path.exists() { return ensure_writable_file(path, "元数据文件"); }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if parent.is_dir() { Ok(()) } else { Err(ConfigError::NotWritable("元数据目录")) }
+    if path.exists() {
+        require_readable_file(path, "元数据文件")?;
+        return ensure_writable_file(path, "元数据文件");
+    }
+    let parent = store::parent_dir(path);
+    NamedTempFile::new_in(parent)
+        .map(|_| ())
+        .map_err(|_| ConfigError::NotWritable("元数据目录"))
 }
 
 fn ensure_writable_directory(path: &Path) -> Result<(), ConfigError> {
@@ -211,5 +242,35 @@ mod tests {
         );
         assert!(normalize_dav_base_url("http://dav.example.com/dav", true).is_err());
         assert!(normalize_dav_base_url("/dav/../secret", false).is_err());
+        assert!(normalize_dav_base_url("https://", true).is_err());
+        assert!(normalize_dav_base_url("https:///dav", true).is_err());
+    }
+
+    #[test]
+    fn metadata_target_requires_writable_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent = dir.path().join("missing/metadata.json");
+        assert!(ensure_metadata_target(&missing_parent).is_err());
+        let valid = dir.path().join("metadata.json");
+        assert!(ensure_metadata_target(&valid).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_readable_file_rejects_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores mode 0000 read checks, so skip when running as root.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("admin.htpasswd");
+        fs::write(&file, "admin:hash\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let probe_readable = File::open(&file).is_ok();
+        if !probe_readable {
+            assert!(matches!(
+                require_readable_file(&file, "管理员密码文件"),
+                Err(ConfigError::MissingFile("管理员密码文件"))
+            ));
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

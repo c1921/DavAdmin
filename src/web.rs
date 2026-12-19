@@ -167,7 +167,11 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
-    if !valid_admin_username(&input.username) || input.password.is_empty() || input.password.len() > 4096 {
+    if !valid_admin_username(&input.username)
+        || input.password.is_empty()
+        || input.password.len() > 4096
+        || input.password.contains(['\r', '\n', '\0'])
+    {
         return Err(login_failed());
     }
     let source = source_ip(&state, &headers, Some(peer));
@@ -366,17 +370,22 @@ async fn delete_user_device(
     let user = find_user_mut(&mut metadata, &user_id)?;
     let index = user.devices.iter().position(|device| device.id == device_id)
         .ok_or_else(|| ApiError::not_found("设备不存在"))?;
+    let timestamp = now();
     let mut usernames = HashSet::new();
     for app in &mut user.applications {
+        let before = app.credentials.len();
         app.credentials.retain(|credential| {
             if credential.device_id == device_id {
                 usernames.insert(credential.username.clone());
                 false
             } else { true }
         });
+        if app.credentials.len() != before {
+            app.updated_at = timestamp.clone();
+        }
     }
     user.devices.remove(index);
-    user.updated_at = now();
+    user.updated_at = timestamp;
     commit_revocation(&state, metadata, usernames).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -443,11 +452,13 @@ async fn create_application(
         let metadata = state.metadata.read().await;
         validate_new_application(&metadata, &user_id, &application_id, &device_ids)?;
     }
-    state.directories.ensure(&user_id, &application_id).map_err(store_error)?;
     let prepared = prepare_credentials(&state, &user_id, &application_id, &device_ids).await?;
     let _guard = state.mutations.lock().await;
-    let mut metadata = state.metadata.read().await.clone();
+    let previous = state.metadata.read().await.clone();
+    let mut metadata = previous.clone();
     validate_new_application(&metadata, &user_id, &application_id, &device_ids)?;
+    ensure_no_existing_credentials(&state, &prepared)?;
+    state.directories.ensure(&user_id, &application_id).map_err(store_error)?;
     let timestamp = now();
     let application = Application {
         id: application_id.clone(), display_name,
@@ -459,7 +470,7 @@ async fn create_application(
     user.applications.sort_by(|a, b| a.id.cmp(&b.id));
     user.updated_at = now();
     let records = prepared.iter().map(|item| (item.credential.username.clone(), item.record.clone())).collect();
-    commit_activation(&state, metadata, records).await?;
+    commit_activation(&state, &previous, metadata, records).await?;
     let dav_url = application_url(&state.config.dav_base_url, &user_id, &application_id);
     let credentials = prepared.into_iter().map(|item| IssuedCredential {
         device_id: item.credential.device_id,
@@ -533,8 +544,11 @@ async fn add_application_devices(
     }
     let prepared = prepare_credentials(&state, &user_id, &application_id, &device_ids).await?;
     let _guard = state.mutations.lock().await;
-    let mut metadata = state.metadata.read().await.clone();
+    let previous = state.metadata.read().await.clone();
+    let mut metadata = previous.clone();
     validate_new_bindings(&metadata, &user_id, &application_id, &device_ids)?;
+    ensure_no_existing_credentials(&state, &prepared)?;
+    state.directories.ensure(&user_id, &application_id).map_err(store_error)?;
     let user = find_user_mut(&mut metadata, &user_id)?;
     let app = find_application_mut(user, &application_id)?;
     app.credentials.extend(prepared.iter().map(|item| item.credential.clone()));
@@ -542,7 +556,7 @@ async fn add_application_devices(
     app.updated_at = now();
     user.updated_at = now();
     let records = prepared.iter().map(|item| (item.credential.username.clone(), item.record.clone())).collect();
-    commit_activation(&state, metadata, records).await?;
+    commit_activation(&state, &previous, metadata, records).await?;
     let dav_url = application_url(&state.config.dav_base_url, &user_id, &application_id);
     let output = prepared.into_iter().map(|item| IssuedCredential {
         device_id: item.credential.device_id, username: item.credential.username,
@@ -732,12 +746,40 @@ fn application_url(base: &str, user_id: &str, application_id: &str) -> String {
     format!("{base}/{user_id}/{application_id}/")
 }
 
-async fn commit_activation(
-    state: &AppState, metadata: Metadata, records: Vec<(String, String)>,
+fn ensure_no_existing_credentials(
+    state: &AppState,
+    prepared: &[PreparedCredential],
 ) -> Result<(), ApiError> {
+    let existing = state.credentials.usernames().map_err(store_error)?;
+    if prepared
+        .iter()
+        .any(|item| existing.contains(&item.credential.username))
+    {
+        return Err(ApiError::conflict("生成的 WebDAV 账号已经存在；请先清理未归类账号"));
+    }
+    Ok(())
+}
+
+async fn commit_activation(
+    state: &AppState, previous: &Metadata, metadata: Metadata, records: Vec<(String, String)>,
+) -> Result<(), ApiError> {
+    let added: HashSet<String> = records.iter().map(|(username, _)| username.clone()).collect();
     state.credentials.upsert_many(records).map_err(store_error)?;
-    state.metadata_store.save(&metadata).map_err(store_error)?;
-    state.authorization.save(&metadata.authorization_groups()).map_err(store_error)?;
+    if let Err(error) = state.metadata_store.save(&metadata) {
+        if let Err(rollback_err) = state.credentials.remove(&added) {
+            tracing::error!(error = %rollback_err, "credential rollback failed after metadata save error");
+        }
+        return Err(store_error(error));
+    }
+    if let Err(error) = state.authorization.save(&metadata.authorization_groups()) {
+        if let Err(rollback_err) = state.metadata_store.save(previous) {
+            tracing::error!(error = %rollback_err, "metadata rollback failed after authorization save error");
+        }
+        if let Err(rollback_err) = state.credentials.remove(&added) {
+            tracing::error!(error = %rollback_err, "credential rollback failed after authorization save error");
+        }
+        return Err(store_error(error));
+    }
     *state.metadata.write().await = metadata;
     Ok(())
 }
@@ -746,13 +788,24 @@ async fn commit_revocation(
     state: &AppState, metadata: Metadata, usernames: HashSet<String>,
 ) -> Result<(), ApiError> {
     state.authorization.save(&metadata.authorization_groups()).map_err(store_error)?;
-    if !usernames.is_empty() { state.credentials.remove(&usernames).map_err(store_error)?; }
-    if let Err(error) = state.metadata_store.save(&metadata) {
-        *state.metadata.write().await = metadata;
+    let credential_error = if usernames.is_empty() {
+        None
+    } else {
+        state.credentials.remove(&usernames).err()
+    };
+    let metadata_error = state.metadata_store.save(&metadata).err();
+    *state.metadata.write().await = metadata;
+    if let Some(error) = credential_error {
+        tracing::error!(error = %error, "credential removal failed after authorization revocation");
+        if let Some(meta_error) = metadata_error {
+            tracing::error!(error = %meta_error, "metadata commit also failed after authorization revocation");
+        }
+        return Err(ApiError::internal());
+    }
+    if let Some(error) = metadata_error {
         tracing::error!(error = %error, "metadata commit failed after credential revocation");
         return Err(ApiError::internal());
     }
-    *state.metadata.write().await = metadata;
     Ok(())
 }
 
@@ -806,12 +859,17 @@ fn valid_admin_username(value: &str) -> bool {
 }
 
 fn source_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    if state.config.trust_proxy_headers
-        && let Some(value) = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok())
-        && let Some(first) = value.split(',').next()
-        && first.trim().parse::<std::net::IpAddr>().is_ok()
-    {
-        return first.trim().to_owned();
+    if state.config.trust_proxy_headers {
+        for value in headers.get_all("x-forwarded-for").iter().rev() {
+            if let Ok(text) = value.to_str() {
+                for candidate in text.rsplit(',') {
+                    let candidate = candidate.trim();
+                    if candidate.parse::<std::net::IpAddr>().is_ok() {
+                        return candidate.to_owned();
+                    }
+                }
+            }
+        }
     }
     peer.map(|address| address.ip().to_string()).unwrap_or_else(|| "unknown".to_owned())
 }
@@ -824,17 +882,43 @@ fn login_failed() -> ApiError {
 struct LoginLimiter { attempts: HashMap<String, VecDeque<Instant>> }
 
 impl LoginLimiter {
+    const WINDOW: Duration = Duration::from_secs(300);
+    const MAX_ATTEMPTS: usize = 5;
+    const MAX_KEYS: usize = 4096;
+
     fn allow(&mut self, key: &str) -> bool {
-        const WINDOW: Duration = Duration::from_secs(300);
-        const MAX_ATTEMPTS: usize = 5;
-        let now = Instant::now();
+        self.allow_at(key, Instant::now())
+    }
+
+    fn allow_at(&mut self, key: &str, now: Instant) -> bool {
+        if !self.attempts.contains_key(key) && self.attempts.len() >= Self::MAX_KEYS {
+            self.prune(now);
+            if self.attempts.len() >= Self::MAX_KEYS
+                && let Some(evict) = self
+                    .attempts
+                    .iter()
+                    .min_by_key(|(_, entries)| (entries.len() >= Self::MAX_ATTEMPTS, entries.back().copied()))
+                    .map(|(candidate, _)| candidate.clone())
+            {
+                self.attempts.remove(&evict);
+            }
+        }
         let attempts = self.attempts.entry(key.to_owned()).or_default();
-        while attempts.front().is_some_and(|attempt| now.duration_since(*attempt) > WINDOW) {
+        while attempts.front().is_some_and(|attempt| now.duration_since(*attempt) > Self::WINDOW) {
             attempts.pop_front();
         }
-        if attempts.len() >= MAX_ATTEMPTS { return false; }
+        if attempts.len() >= Self::MAX_ATTEMPTS { return false; }
         attempts.push_back(now);
         true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.attempts.retain(|_, entries| {
+            while entries.front().is_some_and(|attempt| now.duration_since(*attempt) > Self::WINDOW) {
+                entries.pop_front();
+            }
+            !entries.is_empty()
+        });
     }
 
     fn clear(&mut self, key: &str) { self.attempts.remove(key); }
@@ -1161,5 +1245,143 @@ mod tests {
         assert!(broken["apache"]["warnings"].as_array().unwrap().iter().any(
             |warning| warning.as_str().unwrap().contains("面板创建的凭据不会生效")
         ));
+    }
+
+    #[test]
+    fn root_base_path_renders_valid_asset_and_api_paths() {
+        let html = assets::index("/");
+        assert!(html.contains(r#"<meta name="davadmin-base" content="">"#));
+        assert!(html.contains(r#"href="/assets/app.css""#));
+        assert!(html.contains(r#"src="/assets/app.js""#));
+        assert!(!html.contains("//assets/"));
+    }
+
+    #[tokio::test]
+    async fn source_ip_uses_rightmost_forwarded_ip() {
+        let directory = tempfile::tempdir().unwrap();
+        let users_file = directory.path().join("users.htpasswd");
+        let groups_file = directory.path().join("apps.groups");
+        let admin_file = directory.path().join("admin.htpasswd");
+        let metadata_file = directory.path().join("metadata.json");
+        let data_root = directory.path().join("data");
+        std::fs::create_dir(&data_root).unwrap();
+        std::fs::write(&users_file, "").unwrap();
+        std::fs::write(&groups_file, "").unwrap();
+        std::fs::write(&admin_file, "admin:fake\n").unwrap();
+        let config = Arc::new(ValidatedConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_path: "/dav-admin".into(),
+            dav_base_url: "/dav".into(),
+            users_file,
+            groups_file,
+            admin_file,
+            metadata_file,
+            data_root,
+            htpasswd_path: "fake".into(),
+            apache_config_dir: directory.path().join("apache2"),
+            bcrypt_cost: 12,
+            session_key: vec![42; 32],
+            session_seconds: 3600,
+            trust_proxy_headers: true,
+            secure_cookie: true,
+        });
+        let state = AppState::load(config, Arc::new(FakeHtpasswd)).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("5.6.7.8, 203.0.113.9"),
+        );
+        let peer = Some("127.0.0.1:12345".parse().unwrap());
+        assert_eq!(source_ip(&state, &headers, peer), "203.0.113.9");
+    }
+
+    #[test]
+    fn limiter_bounds_memory_and_preserves_blocked_keys() {
+        let mut limiter = LoginLimiter::default();
+        let start = Instant::now();
+        for _ in 0..LoginLimiter::MAX_ATTEMPTS {
+            assert!(limiter.allow_at("victim|admin", start));
+        }
+        assert!(!limiter.allow_at("victim|admin", start));
+        for index in 0..(LoginLimiter::MAX_KEYS + 32) {
+            assert!(limiter.allow_at(&format!("flood-{index}|ghost"), start));
+        }
+        assert!(limiter.attempts.len() <= LoginLimiter::MAX_KEYS);
+        assert!(!limiter.allow_at("victim|admin", start));
+    }
+
+    #[tokio::test]
+    async fn orphan_conflict_does_not_create_stray_application_directory() {
+        let test = test_app(3600).await;
+        let (cookie, csrf) = login_session(&test.router).await;
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users", r#"{"id":"alice","displayName":"Alice"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/devices", r#"{"id":"phone","displayName":"Phone"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        std::fs::write(&test.users_file, "alice.joplin.phone:$2y$12$existing\n").unwrap();
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/applications", r#"{"id":"joplin","displayName":"Joplin","deviceIds":["phone"]}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(!test.data_root.join("alice/joplin").exists());
+    }
+
+    #[tokio::test]
+    async fn revocation_commits_metadata_even_when_credential_removal_fails() {
+        let test = test_app(3600).await;
+        let (cookie, csrf) = login_session(&test.router).await;
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users", r#"{"id":"alice","displayName":"Alice"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/devices", r#"{"id":"phone","displayName":"Phone"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/applications", r#"{"id":"joplin","displayName":"Joplin","deviceIds":["phone"]}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        // Corrupt users.htpasswd so credentials.remove fails after apps.groups already revoked access.
+        std::fs::write(&test.users_file, "alice.joplin.phone:$2y$12$hash\ncorrupt line without colon\n").unwrap();
+        assert_eq!(
+            request(&test.router, "DELETE", "/dav-admin/api/v1/users/alice/applications/joplin", "", Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(!std::fs::read_to_string(&test.groups_file).unwrap().contains("davadmin.alice.joplin"));
+        let users = response_json(
+            request(&test.router, "GET", "/dav-admin/api/v1/users", "", Some(&cookie), None).await,
+        ).await;
+        assert!(users[0]["applications"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_rolls_back_metadata_and_credentials_when_authorization_fails() {
+        let test = test_app(3600).await;
+        let (cookie, csrf) = login_session(&test.router).await;
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users", r#"{"id":"alice","displayName":"Alice"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/devices", r#"{"id":"phone","displayName":"Phone"}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::CREATED
+        );
+        // Remove groups_file so authorization.save fails when reading existing permissions.
+        std::fs::remove_file(&test.groups_file).unwrap();
+        assert_eq!(
+            request(&test.router, "POST", "/dav-admin/api/v1/users/alice/applications", r#"{"id":"joplin","displayName":"Joplin","deviceIds":["phone"]}"#, Some(&cookie), Some(&csrf)).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(!std::fs::read_to_string(&test.users_file).unwrap().contains("alice.joplin.phone:"));
+        let metadata: Metadata = serde_json::from_slice(
+            &std::fs::read(test._directory.path().join("metadata.json")).unwrap(),
+        ).unwrap();
+        assert!(metadata.users[0].applications.is_empty());
     }
 }

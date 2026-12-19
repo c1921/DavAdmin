@@ -29,7 +29,7 @@ URL:      https://dav.example.com/dav/alice/joplin/
 - `/dav/`、`/dav/{用户}/` 以及未知应用路径默认拒绝；有效账号也不能访问其他应用。
 - 管理员使用独立的 `admin.htpasswd`。会话 Cookie 使用 HMAC-SHA-256 签名、`HttpOnly`、`SameSite=Strict`，生产模式强制 `Secure`。
 - 所有写接口要求会话内 CSRF token；登录失败按来源 IP 和管理员用户名限速。
-- 密码、授权组和元数据文件使用跨进程锁、同目录临时文件、同步和原子替换。
+- 密码、授权组和元数据文件使用跨进程锁、同目录临时文件、保留所有者/属组与权限、同步和原子替换。
 - 新增凭据时最后写授权组；撤销凭据时最先移出授权组。中途失败默认拒绝访问。
 - 启动对账只保留同时存在于元数据、密码文件和正确授权组中的绑定，绝不自动激活孤立记录。
 - DavAdmin 只创建用户/应用目录壳，不浏览、读取、修改或删除其中的 WebDAV 数据。
@@ -60,7 +60,7 @@ sudo a2enmod dav dav_fs auth_basic authn_file authz_groupfile proxy proxy_http s
 
 ```bash
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin davadmin
-sudo install -d -o davadmin -g www-data -m 0750 /etc/webdav
+sudo install -d -o davadmin -g www-data -m 2750 /etc/webdav
 sudo install -d -o davadmin -g www-data -m 2770 /srv/webdav
 sudo install -o davadmin -g www-data -m 0640 /dev/null /etc/webdav/users.htpasswd
 sudo install -o davadmin -g www-data -m 0640 /dev/null /etc/webdav/apps.groups
@@ -72,6 +72,8 @@ openssl rand 48 | sudo tee /etc/webdav/session.key >/dev/null
 sudo chown davadmin:davadmin /etc/webdav/session.key
 sudo chmod 0600 /etc/webdav/session.key
 ```
+
+`/etc/webdav` 的 setgid 位（`2750 davadmin:www-data`）让新创建的临时文件默认继承 `www-data` 属组；同时 `deploy/davadmin.service` 配置了 `SupplementaryGroups=www-data`，并且 DavAdmin 在原子替换前会通过 `fchown` 显式保留原文件的所有者/属组和权限位，确保 `users.htpasswd`、`apps.groups` 始终保持 `davadmin:www-data` (`0640`) 供 Apache 读取，而 `metadata.json` 始终保持 `davadmin:davadmin` (`0600`)。如果服务无法保留现有托管文件的属组（例如 `/etc/webdav` 未设 setgid 且服务进程不在 `www-data` 组中），DavAdmin 会在启动校验时直接拒绝启动，避免首次修改凭据后破坏 Apache 权限。
 
 `/srv/webdav` 的 setgid 位让 DavAdmin 创建的用户和应用目录继承 `www-data` 组；systemd 服务同时使用 `UMask=0007`，因此新目录在 `mkdir` 完成时就应是 `02770`。DavAdmin 检测到正确模式后不会再执行冗余的 `chmod`，从而保持 `RestrictSUIDSGID=true` 的 systemd 加固。
 

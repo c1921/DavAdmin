@@ -15,6 +15,13 @@ use crate::model::{Metadata, SCHEMA_VERSION};
 pub enum StoreError {
     #[error("文件或目录操作失败: {0}")]
     Io(#[from] std::io::Error),
+    #[error("无法保留 {} 的所有者/属组 ({owner}): {source}", path.display())]
+    PreserveOwnership {
+        path: PathBuf,
+        owner: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("密码文件格式损坏")]
     CorruptCredentials,
     #[error("授权组文件格式损坏")]
@@ -237,7 +244,9 @@ impl MetadataStore {
         let content = fs::read(&self.path)?;
         let metadata: Metadata = serde_json::from_slice(&content)
             .map_err(|_| StoreError::CorruptMetadata)?;
-        if metadata.schema_version != SCHEMA_VERSION { return Err(StoreError::CorruptMetadata); }
+        if metadata.schema_version != SCHEMA_VERSION || !metadata.validate() {
+            return Err(StoreError::CorruptMetadata);
+        }
         Ok(metadata)
     }
 
@@ -332,7 +341,14 @@ impl Drop for FileLock {
 }
 
 fn open_lock(path: &Path) -> Result<File, StoreError> {
-    Ok(OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?)
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
 }
 
 fn sibling_lock_path(path: &Path) -> PathBuf {
@@ -348,14 +364,28 @@ fn validate_record(username: &str, record: &str) -> Result<(), StoreError> {
     }
 }
 
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn atomic_write(path: &Path, contents: &[u8], preserve_permissions: bool) -> Result<(), StoreError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let permissions = preserve_permissions.then(|| fs::metadata(path).map(|item| item.permissions())).transpose()?;
+    let parent = parent_dir(path);
+    let existing = preserve_permissions.then(|| fs::metadata(path)).transpose()?;
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(contents)?;
     temp.flush()?;
-    if let Some(permissions) = permissions {
-        temp.as_file().set_permissions(permissions)?;
+    if let Some(existing) = &existing {
+        preserve_ownership(temp.as_file(), existing).map_err(|source| {
+            StoreError::PreserveOwnership {
+                path: path.to_path_buf(),
+                owner: ownership_description(existing),
+                source,
+            }
+        })?;
+        set_preserved_permissions(temp.as_file(), existing)?;
     } else {
         set_private_permissions(temp.as_file())?;
     }
@@ -367,6 +397,46 @@ fn atomic_write(path: &Path, contents: &[u8], preserve_permissions: bool) -> Res
     }
     if let Ok(directory) = File::open(parent) { let _ = directory.sync_all(); }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn preserve_ownership(file: &File, existing: &fs::Metadata) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+
+    let current = file.metadata()?;
+    let uid = (current.uid() != existing.uid()).then_some(existing.uid());
+    let gid = (current.gid() != existing.gid()).then_some(existing.gid());
+    if uid.is_some() || gid.is_some() {
+        fchown(file, uid, gid)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn preserve_ownership(_file: &File, _existing: &fs::Metadata) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ownership_description(metadata: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", metadata.uid(), metadata.gid())
+}
+
+#[cfg(not(unix))]
+fn ownership_description(_metadata: &fs::Metadata) -> String {
+    String::from("unknown")
+}
+
+#[cfg(unix)]
+fn set_preserved_permissions(file: &File, existing: &fs::Metadata) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(existing.permissions().mode() & 0o777))
+}
+
+#[cfg(not(unix))]
+fn set_preserved_permissions(file: &File, existing: &fs::Metadata) -> Result<(), std::io::Error> {
+    file.set_permissions(existing.permissions())
 }
 
 #[cfg(unix)]
@@ -555,13 +625,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn credential_permissions_are_preserved() {
-        use std::os::unix::fs::PermissionsExt;
+    fn credential_permissions_and_ownership_are_preserved() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("users.htpasswd");
         fs::write(&path, "old:hash\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&path).unwrap();
         CredentialStore::new(path.clone()).upsert("new", "new:$2y$12$fake".into()).unwrap();
-        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o640);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        let lock_mode = fs::metadata(sibling_lock_path(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+    }
+
+    #[test]
+    fn parent_dir_handles_bare_filenames() {
+        assert_eq!(parent_dir(Path::new("users.htpasswd")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("/etc/webdav/users.htpasswd")), Path::new("/etc/webdav"));
+    }
+
+    #[test]
+    fn metadata_load_rejects_invalid_or_duplicate_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        fs::write(
+            &path,
+            r#"{"schemaVersion":2,"users":[{"id":"../escape","displayName":"Bad","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","devices":[],"applications":[]}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(MetadataStore::new(path.clone()).load(), Err(StoreError::CorruptMetadata)));
+
+        fs::write(
+            &path,
+            r#"{"schemaVersion":2,"users":[{"id":"alice","displayName":"A","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","devices":[],"applications":[]},{"id":"alice","displayName":"B","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","devices":[],"applications":[]}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(MetadataStore::new(path).load(), Err(StoreError::CorruptMetadata)));
     }
 }

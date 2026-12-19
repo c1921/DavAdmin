@@ -40,16 +40,20 @@ impl ProcessHtpasswd {
         Self { executable }
     }
 
-    async fn write_password(child: &mut Child, password: &str) -> Result<(), HtpasswdError> {
+    async fn write_password(
+        child: &mut Child,
+        password: &str,
+        allow_broken_pipe: bool,
+    ) -> Result<(), HtpasswdError> {
         let mut stdin = child.stdin.take().ok_or(HtpasswdError::Stdin)?;
-        stdin
-            .write_all(password.as_bytes())
-            .await
-            .map_err(|_| HtpasswdError::Stdin)?;
-        stdin
-            .write_all(b"\n")
-            .await
-            .map_err(|_| HtpasswdError::Stdin)?;
+        for chunk in [password.as_bytes(), b"\n"] {
+            if let Err(error) = stdin.write_all(chunk).await {
+                if allow_broken_pipe && error.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(HtpasswdError::Stdin);
+            }
+        }
         drop(stdin);
         Ok(())
     }
@@ -76,7 +80,7 @@ impl Htpasswd for ProcessHtpasswd {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| HtpasswdError::Spawn)?;
-        Self::write_password(&mut child, password).await?;
+        Self::write_password(&mut child, password, false).await?;
         let output = child
             .wait_with_output()
             .await
@@ -112,8 +116,12 @@ impl Htpasswd for ProcessHtpasswd {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| HtpasswdError::Spawn)?;
-        Self::write_password(&mut child, password).await?;
+        Self::write_password(&mut child, password, true).await?;
         let status = child.wait().await.map_err(|_| HtpasswdError::Failed)?;
-        Ok(status.success())
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(3) | Some(6) => Ok(false),
+            _ => Err(HtpasswdError::Failed),
+        }
     }
 }
